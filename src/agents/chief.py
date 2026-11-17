@@ -1,0 +1,610 @@
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, Optional
+
+import httpx
+from sqlalchemy import func
+
+from ..config import Settings, get_settings
+from ..core.bus import EventBus, get_event_bus
+from ..storage.catalog import add_custom_channel
+
+if TYPE_CHECKING:
+    from ..ingestion.supervisor import StreamSupervisor
+from ..storage.models import (
+    Channel,
+    ChatMessage,
+    Mission,
+    SignalCluster,
+    SignalHit,
+    TranscriptPulse,
+    get_engine,
+    get_session,
+)
+from ..storage.search import hybrid_search_pulses
+from .embeddings import EmbeddingClient
+from .mission_worker import MissionEngine
+from .openrouter_utils import build_chat_payload
+
+logger = logging.getLogger(__name__)
+
+CHIEF_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_mission",
+            "description": (
+                "Create and launch a persistent Mission Sub-Agent that continually watches live TV streams "
+                "for a natural-language concept, policy, bill, crisis, or theme, tracking sentiment, framing, "
+                "and cross-network velocity."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "objective_prompt": {
+                        "type": "string",
+                        "description": "Detailed plain-English monitoring instruction including context, sentiment/framing goals, and target subject.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Concise 3-6 word name for the mission.",
+                    },
+                    "countries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ISO-2 country filter (e.g. ['US', 'GB']). Omit for all active streams.",
+                    },
+                    "channel_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional specific channel IDs to restrict monitoring to.",
+                    },
+                    "languages": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ISO language codes (e.g. ['en', 'ar']).",
+                    },
+                },
+                "required": ["objective_prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_missions",
+            "description": "List active, paused, or archived Mission Sub-Agents and their current hit/cluster counts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "paused", "archived", "all"],
+                        "description": "Filter by mission status (default 'all').",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_mission_dossier",
+            "description": "Retrieve the full Living Brief, story clusters ('who broke it first'), sentiment breakdown, and recent verified quotes for a specific Mission.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string", "description": "Mission ID (e.g. msn-...)"}
+                },
+                "required": ["mission_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "control_mission",
+            "description": "Pause, resume, archive, or update the objective of an existing Mission Sub-Agent.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["pause", "resume", "archive", "delete"],
+                    },
+                },
+                "required": ["mission_id", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_live_transcripts",
+            "description": (
+                "Run an instant hybrid semantic + BM25 search across all captured live TV transcripts "
+                "in the recent firehose buffer (works for ad-hoc questions even without an active Mission)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Natural language or keyword search query."},
+                    "minutes_back": {
+                        "type": "integer",
+                        "description": "Lookback window in minutes (default 240).",
+                    },
+                    "country": {
+                        "type": "string",
+                        "description": "Optional ISO-2 country filter (e.g. 'US').",
+                    },
+                    "limit": {"type": "integer", "description": "Max results (default 15)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_streams",
+            "description": (
+                "Inspect, search, activate, deactivate, pin to sub-second realtime, add a custom HLS stream URL, "
+                "or start/stop the global live TV ingestion supervisor."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list_active",
+                            "search_catalog",
+                            "activate_channels",
+                            "deactivate_channels",
+                            "pin_realtime",
+                            "add_custom_stream",
+                            "start_ingestion",
+                            "stop_ingestion",
+                        ],
+                    },
+                    "search": {"type": "string", "description": "Channel name or region search substring."},
+                    "country": {"type": "string", "description": "ISO-2 country code filter (e.g. 'US', 'GB', 'JP')."},
+                    "language": {"type": "string", "description": "Language code filter (e.g. 'eng', 'ara', 'spa', 'rus', 'zho')."},
+                    "channel_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Channel IDs to activate, deactivate, or pin.",
+                    },
+                    "custom_name": {"type": "string", "description": "For add_custom_stream: channel display name."},
+                    "custom_url": {"type": "string", "description": "For add_custom_stream: HLS .m3u8 URL."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_pulse",
+            "description": "Get real-time telemetry of the Global Nervous System: ingestion supervisor state, active stream count, pulses captured in last hour, ASR provider health, and latest breaking hits.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+CHIEF_SYSTEM_PROMPT = """You are the **Chief Intelligence Orchestrator** of **TV Garden**, a real-time global broadcast intelligence system ("a global nervous system over live streaming television").
+
+Your role:
+1. Communicate naturally, concisely, and analytically—like a sharp intelligence briefer, not a generic chatbot.
+2. When the user wants to track an ongoing topic, bill, policy, geopolitical event, market theme, or narrative shift, **immediately call `spawn_mission`** to deploy a persistent Mission Sub-Agent with a rich, well-framed `objective_prompt`.
+3. When the user asks what is happening right now or asks an ad-hoc question, call `search_live_transcripts`, `get_system_pulse`, or `get_mission_dossier` to ground your answer in real broadcast transcripts, quoting channels and timestamps accurately.
+4. When the user wants to adjust which TV channels, countries, regions (e.g., Washington State local news, UK networks, Arabic/Spanish channels), or custom HLS URLs are being monitored, use `manage_streams`.
+5. Never fabricate broadcast quotes. Cite exact channel names and note when ingestion is paused or waiting on API keys.
+"""
+
+
+class ChiefAgent:
+    def __init__(
+        self,
+        mission_engine: MissionEngine,
+        supervisor: StreamSupervisor,
+        embedder: Optional[EmbeddingClient] = None,
+        settings: Optional[Settings] = None,
+        bus: Optional[EventBus] = None,
+    ):
+        self.settings = settings or get_settings()
+        self.bus = bus or get_event_bus()
+        self.mission_engine = mission_engine
+        self.supervisor = supervisor
+        self.embedder = embedder or EmbeddingClient(self.settings)
+        self._http = httpx.AsyncClient(timeout=45.0)
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    async def chat(self, user_message: str, session_id: str = "default") -> dict[str, Any]:
+        clean_msg = user_message.strip()
+        if not clean_msg:
+            return {"reply": "Ready for your directive.", "tool_events": []}
+
+        # Persist user message
+        db = get_session(get_engine())
+        try:
+            db.add(ChatMessage(session_id=session_id, role="user", content=clean_msg))
+            db.commit()
+
+            recent_rows = (
+                db.query(ChatMessage)
+                .filter(ChatMessage.session_id == session_id)
+                .order_by(ChatMessage.id.desc())
+                .limit(16)
+                .all()
+            )
+            history = list(reversed(recent_rows[:-1]))
+        finally:
+            db.close()
+
+        tool_events: list[dict[str, Any]] = []
+
+        if not self.settings.openrouter_api_key:
+            reply_text = await self._offline_command_router(clean_msg, tool_events)
+        else:
+            messages: list[dict[str, Any]] = [{"role": "system", "content": CHIEF_SYSTEM_PROMPT}]
+            for row in history:
+                if row.role in {"user", "assistant"}:
+                    messages.append({"role": row.role, "content": row.content})
+            messages.append({"role": "user", "content": clean_msg})
+
+            reply_text = await self._run_tool_loop(messages, tool_events)
+
+        db2 = get_session(get_engine())
+        try:
+            assistant_row = ChatMessage(
+                session_id=session_id,
+                role="assistant",
+                content=reply_text,
+                metadata_json=json.dumps({"tool_events": tool_events}),
+            )
+            db2.add(assistant_row)
+            db2.commit()
+            msg_dict = assistant_row.to_dict()
+        finally:
+            db2.close()
+
+        return {
+            "reply": reply_text,
+            "message": msg_dict,
+            "tool_events": tool_events,
+        }
+
+    async def _run_tool_loop(
+        self,
+        messages: list[dict[str, Any]],
+        tool_events: list[dict[str, Any]],
+    ) -> str:
+        for _step in range(5):
+            try:
+                extra_headers, body = build_chat_payload(
+                    model=self.settings.chief_model,
+                    messages=messages,
+                    effort="medium",
+                    tools=CHIEF_TOOLS,
+                    tool_choice="auto",
+                    temperature=0.2,
+                )
+                resp = await self._http.post(
+                    f"{self.settings.openrouter_base_url.rstrip('/')}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.settings.openrouter_api_key}",
+                        **extra_headers,
+                    },
+                    json=body,
+                )
+                resp.raise_for_status()
+                choice_msg = resp.json()["choices"][0]["message"]
+            except Exception as exc:
+                logger.exception("Chief Agent LLM error")
+                return (
+                    f"Encountered an OpenRouter model error (`{self.settings.chief_model}`): `{exc}`. "
+                    "Check `OPENROUTER_API_KEY` or `CHIEF_MODEL` in `.env`."
+                )
+
+            tool_calls = choice_msg.get("tool_calls") or []
+            if not tool_calls:
+                return (choice_msg.get("content") or "").strip() or "Directive executed."
+
+            messages.append(choice_msg)
+
+            for tc in tool_calls:
+                fn_name = tc.get("function", {}).get("name", "")
+                raw_args = tc.get("function", {}).get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    args = {}
+
+                await self.bus.publish(
+                    "agent_activity",
+                    {"tool": fn_name, "args": args, "state": "running"},
+                )
+                result = await self._execute_tool(fn_name, args)
+                summary_event = {"tool": fn_name, "args": args, "result_preview": self._summarize_tool_result(fn_name, result)}
+                tool_events.append(summary_event)
+                await self.bus.publish("agent_activity", {**summary_event, "state": "done"})
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", fn_name),
+                        "name": fn_name,
+                        "content": json.dumps(result, ensure_ascii=False)[:12000],
+                    }
+                )
+
+        return "Completed multi-step mission operations. Check your active Mission Dossiers on the right."
+
+    def _summarize_tool_result(self, fn_name: str, res: dict[str, Any]) -> str:
+        if fn_name == "spawn_mission" and res.get("mission"):
+            m = res["mission"]
+            return f"Spawned Mission '{m['title']}' ({m['id']})"
+        if fn_name == "search_live_transcripts":
+            return f"Searched live firehose ({res.get('count', 0)} matching chunks)"
+        if fn_name == "manage_streams":
+            return res.get("summary", "Updated streams")
+        if fn_name == "get_mission_dossier":
+            return f"Loaded dossier ({len(res.get('recent_hits', []))} hits)"
+        return fn_name
+
+    async def _offline_command_router(self, msg: str, tool_events: list[dict[str, Any]]) -> str:
+        """Helpful local execution path if OPENROUTER_API_KEY has not been configured yet."""
+        lower = msg.lower()
+        if any(w in lower for w in ("watch", "monitor", "track", "mission", "bill", "alert")):
+            res = await self._execute_tool("spawn_mission", {"objective_prompt": msg})
+            m = res["mission"]
+            tool_events.append({"tool": "spawn_mission", "args": {"objective_prompt": msg}, "result_preview": f"Spawned {m['title']}"})
+            return (
+                f"Spawned Mission Sub-Agent **{m['title']}** (`{m['id']}`) with {len(m['bm25_keywords'])} lexical anchors.\n\n"
+                f"> **Note:** `OPENROUTER_API_KEY` is not yet set in `.env`, so the mission was compiled using local heuristics. "
+                f"Add `OPENROUTER_API_KEY` and an STT key (`SONIOX_API_KEY` / `GROQ_API_KEY` / `DEEPGRAM_API_KEY`) to unlock full LLM contextual triage and live transcription."
+            )
+
+        status = await self._execute_tool("get_system_pulse", {})
+        return (
+            f"**System Status:** Ingestion `{'ONLINE' if status['supervisor_running'] else 'STANDBY'}` | "
+            f"**{status['active_channels_db']}** channels armed | **{status['pulses_last_60m']}** transcript pulses (last 60m) | "
+            f"**{status['active_missions']}** active missions.\n\n"
+            f"Add `OPENROUTER_API_KEY` in `.env` to enable full conversational reasoning with `{self.settings.chief_model}`, "
+            f"or type `Monitor <topic>` to spin up a heuristic watcher immediately."
+        )
+
+    async def _execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "spawn_mission":
+            scope: dict[str, Any] = {}
+            if args.get("countries"):
+                scope["countries"] = args["countries"]
+            if args.get("channel_ids"):
+                scope["channel_ids"] = args["channel_ids"]
+            if args.get("languages"):
+                scope["languages"] = args["languages"]
+            mission = await self.mission_engine.compile_and_create_mission(
+                objective_prompt=str(args.get("objective_prompt", "")),
+                title=args.get("title"),
+                channel_scope=scope,
+            )
+            return {"status": "ok", "mission": mission}
+
+        if name == "list_missions":
+            status_filter = args.get("status", "all")
+            session = get_session(get_engine())
+            try:
+                q = session.query(Mission).order_by(Mission.updated_at.desc())
+                if status_filter and status_filter != "all":
+                    q = q.filter(Mission.status == status_filter)
+                items = [m.to_dict() for m in q.limit(30).all()]
+                return {"count": len(items), "missions": items}
+            finally:
+                session.close()
+
+        if name == "get_mission_dossier":
+            m_id = str(args.get("mission_id", ""))
+            session = get_session(get_engine())
+            try:
+                m = session.get(Mission, m_id)
+                if not m:
+                    return {"error": f"Mission {m_id} not found"}
+                clusters = (
+                    session.query(SignalCluster)
+                    .filter(SignalCluster.mission_id == m_id)
+                    .order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc())
+                    .limit(10)
+                    .all()
+                )
+                hits = (
+                    session.query(SignalHit)
+                    .filter(SignalHit.mission_id == m_id)
+                    .order_by(SignalHit.created_at.desc())
+                    .limit(20)
+                    .all()
+                )
+                return {
+                    "mission": m.to_dict(),
+                    "clusters": [c.to_dict() for c in clusters],
+                    "recent_hits": [h.to_dict() for h in hits],
+                }
+            finally:
+                session.close()
+
+        if name == "control_mission":
+            m_id = str(args.get("mission_id", ""))
+            action = str(args.get("action", "")).lower()
+            session = get_session(get_engine())
+            try:
+                m = session.get(Mission, m_id)
+                if not m:
+                    return {"error": f"Mission {m_id} not found"}
+                if action == "delete":
+                    session.delete(m)
+                    session.commit()
+                    await self.bus.publish("mission_deleted", {"id": m_id})
+                    return {"status": "deleted", "mission_id": m_id}
+                if action == "pause":
+                    m.status = "paused"
+                elif action == "resume":
+                    m.status = "active"
+                elif action == "archive":
+                    m.status = "archived"
+                m.updated_at = datetime.now(timezone.utc)
+                session.commit()
+                d = m.to_dict()
+            finally:
+                session.close()
+            await self.bus.publish("mission_updated", d)
+            return {"status": "ok", "mission": d}
+
+        if name == "search_live_transcripts":
+            query = str(args.get("query", "")).strip()
+            minutes_back = int(args.get("minutes_back") or 240)
+            country = args.get("country")
+            limit = min(40, int(args.get("limit") or 15))
+            q_vec = await self.embedder.embed_one(query, is_query=True) if query else None
+            session = get_session(get_engine())
+            try:
+                results = hybrid_search_pulses(
+                    session,
+                    query_text=query,
+                    query_vec_blob=q_vec,
+                    minutes_back=minutes_back,
+                    country=country,
+                    limit=limit,
+                )
+                return {"count": len(results), "results": results}
+            finally:
+                session.close()
+
+        if name == "manage_streams":
+            return await self._tool_manage_streams(args)
+
+        if name == "get_system_pulse":
+            session = get_session(get_engine())
+            try:
+                since_60m = datetime.now(timezone.utc) - timedelta(minutes=60)
+                active_ch = session.query(func.count(Channel.id)).filter(Channel.is_active.is_(True)).scalar() or 0
+                total_ch = session.query(func.count(Channel.id)).scalar() or 0
+                pulses_60m = (
+                    session.query(func.count(TranscriptPulse.id))
+                    .filter(TranscriptPulse.created_at >= since_60m)
+                    .scalar()
+                    or 0
+                )
+                active_missions = (
+                    session.query(func.count(Mission.id)).filter(Mission.status == "active").scalar() or 0
+                )
+                recent_hits = (
+                    session.query(SignalHit).order_by(SignalHit.created_at.desc()).limit(5).all()
+                )
+                return {
+                    "supervisor_running": self.supervisor.is_running,
+                    "active_workers": len(self.supervisor.status_snapshot()["streams"]),
+                    "active_channels_db": int(active_ch),
+                    "catalog_total_channels": int(total_ch),
+                    "pulses_last_60m": int(pulses_60m),
+                    "active_missions": int(active_missions),
+                    "asr_status": self.supervisor.asr.status_summary(),
+                    "latest_hits": [h.to_dict() for h in recent_hits],
+                }
+            finally:
+                session.close()
+
+        return {"error": f"Unknown tool: {name}"}
+
+    async def _tool_manage_streams(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "list_active"))
+        if action == "start_ingestion":
+            await self.supervisor.start()
+            return {"status": "ok", "summary": "Started live stream ingestion supervisor."}
+        if action == "stop_ingestion":
+            await self.supervisor.stop()
+            return {"status": "ok", "summary": "Stopped live stream ingestion supervisor."}
+
+        session = get_session(get_engine())
+        try:
+            if action == "list_active":
+                rows = (
+                    session.query(Channel)
+                    .filter(Channel.is_active.is_(True))
+                    .order_by(Channel.is_pinned_rt.desc(), Channel.health_score.desc())
+                    .all()
+                )
+                return {
+                    "count": len(rows),
+                    "summary": f"{len(rows)} active channels",
+                    "channels": [r.to_dict() for r in rows],
+                }
+
+            if action == "search_catalog":
+                q = session.query(Channel)
+                if args.get("country"):
+                    q = q.filter(Channel.country == str(args["country"]).upper())
+                if args.get("language"):
+                    lang_sub = str(args["language"]).lower()
+                    q = q.filter(Channel.languages_json.contains(lang_sub))
+                if args.get("search"):
+                    s = f"%{args['search']}%"
+                    q = q.filter((Channel.name.ilike(s)) | (Channel.region.ilike(s)))
+                rows = q.order_by(Channel.is_active.desc(), Channel.health_score.desc()).limit(30).all()
+                return {
+                    "count": len(rows),
+                    "summary": f"Found {len(rows)} channels matching query",
+                    "channels": [r.to_dict() for r in rows],
+                }
+
+            if action in {"activate_channels", "deactivate_channels", "pin_realtime"}:
+                ids = args.get("channel_ids") or []
+                if not ids:
+                    return {"error": "Provide channel_ids"}
+                rows = session.query(Channel).filter(Channel.id.in_(ids)).all()
+                for r in rows:
+                    if action == "activate_channels":
+                        r.is_active = True
+                        r.consecutive_failures = 0
+                    elif action == "deactivate_channels":
+                        r.is_active = False
+                        r.is_pinned_rt = False
+                    elif action == "pin_realtime":
+                        r.is_active = True
+                        r.is_pinned_rt = True
+                session.commit()
+                await self.supervisor.trigger_reconcile()
+                return {
+                    "status": "ok",
+                    "summary": f"{action} applied to {len(rows)} channel(s)",
+                    "channels": [r.to_dict() for r in rows],
+                }
+
+            if action == "add_custom_stream":
+                cname = str(args.get("custom_name") or "").strip()
+                curl = str(args.get("custom_url") or "").strip()
+                if not cname or not curl:
+                    return {"error": "custom_name and custom_url are required"}
+                ch = add_custom_channel(
+                    session,
+                    name=cname,
+                    stream_url=curl,
+                    country=str(args.get("country") or "US"),
+                    language=str(args.get("language") or "eng"),
+                    activate=True,
+                )
+                await self.supervisor.trigger_reconcile()
+                return {
+                    "status": "ok",
+                    "summary": f"Added and activated custom stream '{ch.name}'",
+                    "channel": ch.to_dict(),
+                }
+        finally:
+            session.close()
+
+        return {"error": f"Unsupported stream action: {action}"}
