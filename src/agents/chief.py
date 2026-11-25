@@ -10,7 +10,14 @@ from sqlalchemy import func
 
 from ..config import Settings, get_settings
 from ..core.bus import EventBus, get_event_bus
-from ..storage.catalog import add_custom_channel
+from ..storage.catalog import (
+    add_custom_channel,
+    apply_basket,
+    apply_stream_pack,
+    expand_lang_variants,
+    list_baskets,
+    upsert_custom_basket,
+)
 
 if TYPE_CHECKING:
     from ..ingestion.supervisor import StreamSupervisor
@@ -18,13 +25,16 @@ from ..storage.models import (
     Channel,
     ChatMessage,
     Mission,
+    SignalAlert,
     SignalCluster,
     SignalHit,
     TranscriptPulse,
     get_engine,
     get_session,
+    run_db,
 )
 from ..storage.search import hybrid_search_pulses
+from .baseline import compute_mission_baseline_movement
 from .embeddings import EmbeddingClient
 from .mission_worker import MissionEngine
 from .openrouter_utils import build_chat_payload
@@ -65,7 +75,15 @@ CHIEF_TOOLS: list[dict[str, Any]] = [
                     "languages": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional ISO language codes (e.g. ['en', 'ar']).",
+                        "description": (
+                            "ONLY provide if the user explicitly asks to restrict to specific spoken languages "
+                            "(e.g. ['es']). Omit by default so translated foreign-language streams are also monitored."
+                        ),
+                    },
+                    "categories": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional channel theme filter (e.g. ['news', 'business', 'legislative']). Omit for all armed channels.",
                     },
                 },
                 "required": ["objective_prompt"],
@@ -162,14 +180,40 @@ CHIEF_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "enum": [
                             "list_active",
+                            "list_baskets",
                             "search_catalog",
                             "activate_channels",
                             "deactivate_channels",
                             "pin_realtime",
+                            "apply_pack",
+                            "create_basket",
                             "add_custom_stream",
                             "start_ingestion",
                             "stop_ingestion",
                         ],
+                    },
+                    "pack_id": {
+                        "type": "string",
+                        "description": "For apply_pack: preset ID ('global_english', 'multilingual_osint', 'us_national_civic', 'global_markets') or custom Basket ID.",
+                    },
+                    "basket_name": {
+                        "type": "string",
+                        "description": "For create_basket: display name for a custom multi-country/language/category stream basket.",
+                    },
+                    "countries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "For create_basket: ISO-2 country list (e.g. ['US', 'CA']).",
+                    },
+                    "languages": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "For create_basket: language codes (e.g. ['eng', 'ara']).",
+                    },
+                    "categories": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "For create_basket or search_catalog: channel themes ('news', 'business', 'legislative', 'weather', 'documentary', 'general', 'sports', 'entertainment').",
                     },
                     "search": {"type": "string", "description": "Channel name or region search substring."},
                     "country": {"type": "string", "description": "ISO-2 country code filter (e.g. 'US', 'GB', 'JP')."},
@@ -199,10 +243,11 @@ CHIEF_TOOLS: list[dict[str, Any]] = [
 CHIEF_SYSTEM_PROMPT = """You are the **Chief Intelligence Orchestrator** of **TV Garden**, a real-time global broadcast intelligence system ("a global nervous system over live streaming television").
 
 Your role:
-1. Communicate naturally, concisely, and analytically—like a sharp intelligence briefer, not a generic chatbot.
+1. Communicate naturally, concisely, and analytically—like a sharp intelligence briefer focused on **signal movement vs. baseline**, not raw mention counts.
 2. When the user wants to track an ongoing topic, bill, policy, geopolitical event, market theme, or narrative shift, **immediately call `spawn_mission`** to deploy a persistent Mission Sub-Agent with a rich, well-framed `objective_prompt`.
-3. When the user asks what is happening right now or asks an ad-hoc question, call `search_live_transcripts`, `get_system_pulse`, or `get_mission_dossier` to ground your answer in real broadcast transcripts, quoting channels and timestamps accurately.
-4. When the user wants to adjust which TV channels, countries, regions (e.g., Washington State local news, UK networks, Arabic/Spanish channels), or custom HLS URLs are being monitored, use `manage_streams`.
+   - **Cross-Lingual Rule:** TV Garden automatically translates Arabic, Spanish, French, Russian, Chinese, and other global streams into English. **NEVER set `languages: ["en"]` on `spawn_mission`** unless the user explicitly asks to restrict to a specific spoken language—leave `languages` omitted so missions capture cross-country narrative splits.
+3. When the user asks what is happening right now or asks an ad-hoc question, call `search_live_transcripts`, `get_system_pulse`, or `get_mission_dossier` to ground your answer in real broadcast transcripts, normalized airtime share, baseline movement (z-score / fold change), and framing shifts.
+4. When the user wants custom channel combinations ("all US + Canada English news", "Arabic + English business & news", regional local stations, or custom HLS URLs), use `manage_streams` (`create_basket`, `apply_pack`, `search_catalog`, etc.).
 5. Never fabricate broadcast quotes. Cite exact channel names and note when ingestion is paused or waiting on API keys.
 """
 
@@ -231,22 +276,24 @@ class ChiefAgent:
         if not clean_msg:
             return {"reply": "Ready for your directive.", "tool_events": []}
 
-        # Persist user message
-        db = get_session(get_engine())
-        try:
-            db.add(ChatMessage(session_id=session_id, role="user", content=clean_msg))
-            db.commit()
+        def _record_user_and_load_history() -> list[tuple[str, str]]:
+            db = get_session(get_engine())
+            try:
+                db.add(ChatMessage(session_id=session_id, role="user", content=clean_msg))
+                db.commit()
 
-            recent_rows = (
-                db.query(ChatMessage)
-                .filter(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.id.desc())
-                .limit(16)
-                .all()
-            )
-            history = list(reversed(recent_rows[:-1]))
-        finally:
-            db.close()
+                recent_rows = (
+                    db.query(ChatMessage)
+                    .filter(ChatMessage.session_id == session_id)
+                    .order_by(ChatMessage.id.desc())
+                    .limit(16)
+                    .all()
+                )
+                return [(r.role, r.content) for r in reversed(recent_rows[:-1])]
+            finally:
+                db.close()
+
+        history = await run_db(_record_user_and_load_history)
 
         tool_events: list[dict[str, Any]] = []
 
@@ -254,26 +301,29 @@ class ChiefAgent:
             reply_text = await self._offline_command_router(clean_msg, tool_events)
         else:
             messages: list[dict[str, Any]] = [{"role": "system", "content": CHIEF_SYSTEM_PROMPT}]
-            for row in history:
-                if row.role in {"user", "assistant"}:
-                    messages.append({"role": row.role, "content": row.content})
+            for role, content in history:
+                if role in {"user", "assistant"}:
+                    messages.append({"role": role, "content": content})
             messages.append({"role": "user", "content": clean_msg})
 
             reply_text = await self._run_tool_loop(messages, tool_events)
 
-        db2 = get_session(get_engine())
-        try:
-            assistant_row = ChatMessage(
-                session_id=session_id,
-                role="assistant",
-                content=reply_text,
-                metadata_json=json.dumps({"tool_events": tool_events}),
-            )
-            db2.add(assistant_row)
-            db2.commit()
-            msg_dict = assistant_row.to_dict()
-        finally:
-            db2.close()
+        def _record_assistant() -> dict[str, Any]:
+            db2 = get_session(get_engine())
+            try:
+                assistant_row = ChatMessage(
+                    session_id=session_id,
+                    role="assistant",
+                    content=reply_text,
+                    metadata_json=json.dumps({"tool_events": tool_events}),
+                )
+                db2.add(assistant_row)
+                db2.commit()
+                return assistant_row.to_dict()
+            finally:
+                db2.close()
+
+        msg_dict = await run_db(_record_assistant)
 
         return {
             "reply": reply_text,
@@ -286,6 +336,8 @@ class ChiefAgent:
         messages: list[dict[str, Any]],
         tool_events: list[dict[str, Any]],
     ) -> str:
+        if self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=45.0)
         for _step in range(5):
             try:
                 extra_headers, body = build_chat_payload(
@@ -388,8 +440,18 @@ class ChiefAgent:
                 scope["countries"] = args["countries"]
             if args.get("channel_ids"):
                 scope["channel_ids"] = args["channel_ids"]
+            if args.get("categories"):
+                scope["categories"] = args["categories"]
             if args.get("languages"):
-                scope["languages"] = args["languages"]
+                # Guard against LLM reflexively setting ["en"] when user didn't ask for English-only
+                langs_req = [str(l).strip().lower() for l in args["languages"] if str(l).strip()]
+                obj_low = str(args.get("objective_prompt", "")).lower()
+                explicitly_english_only = any(
+                    phrase in obj_low
+                    for phrase in ("english only", "only english", "in english", "english-language", "english channels")
+                )
+                if not (langs_req in (["en"], ["eng"]) and not explicitly_english_only):
+                    scope["languages"] = langs_req
             mission = await self.mission_engine.compile_and_create_mission(
                 objective_prompt=str(args.get("objective_prompt", "")),
                 title=args.get("title"),
@@ -399,71 +461,86 @@ class ChiefAgent:
 
         if name == "list_missions":
             status_filter = args.get("status", "all")
-            session = get_session(get_engine())
-            try:
-                q = session.query(Mission).order_by(Mission.updated_at.desc())
-                if status_filter and status_filter != "all":
-                    q = q.filter(Mission.status == status_filter)
-                items = [m.to_dict() for m in q.limit(30).all()]
-                return {"count": len(items), "missions": items}
-            finally:
-                session.close()
+
+            def _list_missions_sync() -> dict[str, Any]:
+                session = get_session(get_engine())
+                try:
+                    q = session.query(Mission).order_by(Mission.updated_at.desc())
+                    if status_filter and status_filter != "all":
+                        q = q.filter(Mission.status == status_filter)
+                    items = [m.to_dict() for m in q.limit(30).all()]
+                    return {"count": len(items), "missions": items}
+                finally:
+                    session.close()
+
+            return await run_db(_list_missions_sync)
 
         if name == "get_mission_dossier":
             m_id = str(args.get("mission_id", ""))
-            session = get_session(get_engine())
-            try:
-                m = session.get(Mission, m_id)
-                if not m:
-                    return {"error": f"Mission {m_id} not found"}
-                clusters = (
-                    session.query(SignalCluster)
-                    .filter(SignalCluster.mission_id == m_id)
-                    .order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc())
-                    .limit(10)
-                    .all()
-                )
-                hits = (
-                    session.query(SignalHit)
-                    .filter(SignalHit.mission_id == m_id)
-                    .order_by(SignalHit.created_at.desc())
-                    .limit(20)
-                    .all()
-                )
-                return {
-                    "mission": m.to_dict(),
-                    "clusters": [c.to_dict() for c in clusters],
-                    "recent_hits": [h.to_dict() for h in hits],
-                }
-            finally:
-                session.close()
+
+            def _dossier_sync() -> dict[str, Any]:
+                session = get_session(get_engine())
+                try:
+                    m = session.get(Mission, m_id)
+                    if not m:
+                        return {"error": f"Mission {m_id} not found"}
+                    clusters = (
+                        session.query(SignalCluster)
+                        .filter(SignalCluster.mission_id == m_id)
+                        .order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc())
+                        .limit(10)
+                        .all()
+                    )
+                    hits = (
+                        session.query(SignalHit)
+                        .filter(SignalHit.mission_id == m_id)
+                        .order_by(SignalHit.created_at.desc())
+                        .limit(20)
+                        .all()
+                    )
+                    return {
+                        "mission": m.to_dict(),
+                        "baseline_movement": compute_mission_baseline_movement(session, m),
+                        "clusters": [c.to_dict() for c in clusters],
+                        "recent_hits": [h.to_dict() for h in hits],
+                    }
+                finally:
+                    session.close()
+
+            return await run_db(_dossier_sync)
 
         if name == "control_mission":
             m_id = str(args.get("mission_id", ""))
             action = str(args.get("action", "")).lower()
-            session = get_session(get_engine())
-            try:
-                m = session.get(Mission, m_id)
-                if not m:
+            if action == "delete":
+                deleted = await self.mission_engine.delete_mission(m_id)
+                if not deleted:
                     return {"error": f"Mission {m_id} not found"}
-                if action == "delete":
-                    session.delete(m)
+                return {"status": "deleted", "mission_id": m_id}
+
+            def _control_sync() -> tuple[str, Any]:
+                session = get_session(get_engine())
+                try:
+                    m = session.get(Mission, m_id)
+                    if not m:
+                        return ("not_found", None)
+                    if action == "pause":
+                        m.status = "paused"
+                    elif action == "resume":
+                        m.status = "active"
+                    elif action == "archive":
+                        m.status = "archived"
+                    m.updated_at = datetime.now(timezone.utc)
                     session.commit()
-                    await self.bus.publish("mission_deleted", {"id": m_id})
-                    return {"status": "deleted", "mission_id": m_id}
-                if action == "pause":
-                    m.status = "paused"
-                elif action == "resume":
-                    m.status = "active"
-                elif action == "archive":
-                    m.status = "archived"
-                m.updated_at = datetime.now(timezone.utc)
-                session.commit()
-                d = m.to_dict()
-            finally:
-                session.close()
-            await self.bus.publish("mission_updated", d)
-            return {"status": "ok", "mission": d}
+                    return ("updated", m.to_dict())
+                finally:
+                    session.close()
+
+            outcome, payload = await run_db(_control_sync)
+            if outcome == "not_found":
+                return {"error": f"Mission {m_id} not found"}
+            await self.bus.publish("mission_updated", payload)
+            return {"status": "ok", "mission": payload}
 
         if name == "search_live_transcripts":
             query = str(args.get("query", "")).strip()
@@ -471,53 +548,64 @@ class ChiefAgent:
             country = args.get("country")
             limit = min(40, int(args.get("limit") or 15))
             q_vec = await self.embedder.embed_one(query, is_query=True) if query else None
-            session = get_session(get_engine())
-            try:
-                results = hybrid_search_pulses(
-                    session,
-                    query_text=query,
-                    query_vec_blob=q_vec,
-                    minutes_back=minutes_back,
-                    country=country,
-                    limit=limit,
-                )
-                return {"count": len(results), "results": results}
-            finally:
-                session.close()
+
+            def _search_sync() -> dict[str, Any]:
+                session = get_session(get_engine())
+                try:
+                    results = hybrid_search_pulses(
+                        session,
+                        query_text=query,
+                        query_vec_blob=q_vec,
+                        minutes_back=minutes_back,
+                        country=country,
+                        limit=limit,
+                    )
+                    return {"count": len(results), "results": results}
+                finally:
+                    session.close()
+
+            return await run_db(_search_sync)
 
         if name == "manage_streams":
             return await self._tool_manage_streams(args)
 
         if name == "get_system_pulse":
-            session = get_session(get_engine())
-            try:
-                since_60m = datetime.now(timezone.utc) - timedelta(minutes=60)
-                active_ch = session.query(func.count(Channel.id)).filter(Channel.is_active.is_(True)).scalar() or 0
-                total_ch = session.query(func.count(Channel.id)).scalar() or 0
-                pulses_60m = (
-                    session.query(func.count(TranscriptPulse.id))
-                    .filter(TranscriptPulse.created_at >= since_60m)
-                    .scalar()
-                    or 0
-                )
-                active_missions = (
-                    session.query(func.count(Mission.id)).filter(Mission.status == "active").scalar() or 0
-                )
-                recent_hits = (
-                    session.query(SignalHit).order_by(SignalHit.created_at.desc()).limit(5).all()
-                )
-                return {
-                    "supervisor_running": self.supervisor.is_running,
-                    "active_workers": len(self.supervisor.status_snapshot()["streams"]),
-                    "active_channels_db": int(active_ch),
-                    "catalog_total_channels": int(total_ch),
-                    "pulses_last_60m": int(pulses_60m),
-                    "active_missions": int(active_missions),
-                    "asr_status": self.supervisor.asr.status_summary(),
-                    "latest_hits": [h.to_dict() for h in recent_hits],
-                }
-            finally:
-                session.close()
+            def _pulse_sync() -> dict[str, Any]:
+                session = get_session(get_engine())
+                try:
+                    since_60m = datetime.now(timezone.utc) - timedelta(minutes=60)
+                    active_ch = session.query(func.count(Channel.id)).filter(Channel.is_active.is_(True)).scalar() or 0
+                    total_ch = session.query(func.count(Channel.id)).scalar() or 0
+                    pulses_60m = (
+                        session.query(func.count(TranscriptPulse.id))
+                        .filter(TranscriptPulse.created_at >= since_60m)
+                        .scalar()
+                        or 0
+                    )
+                    active_missions = (
+                        session.query(func.count(Mission.id)).filter(Mission.status == "active").scalar() or 0
+                    )
+                    recent_hits = (
+                        session.query(SignalHit).order_by(SignalHit.created_at.desc()).limit(5).all()
+                    )
+                    recent_alerts = (
+                        session.query(SignalAlert).order_by(SignalAlert.created_at.desc()).limit(5).all()
+                    )
+                    return {
+                        "supervisor_running": self.supervisor.is_running,
+                        "active_workers": len(self.supervisor.status_snapshot()["streams"]),
+                        "active_channels_db": int(active_ch),
+                        "catalog_total_channels": int(total_ch),
+                        "pulses_last_60m": int(pulses_60m),
+                        "active_missions": int(active_missions),
+                        "asr_status": self.supervisor.asr.status_summary(),
+                        "recent_regime_alerts": [a.to_dict() for a in recent_alerts],
+                        "latest_hits": [h.to_dict() for h in recent_hits],
+                    }
+                finally:
+                    session.close()
+
+            return await run_db(_pulse_sync)
 
         return {"error": f"Unknown tool: {name}"}
 
@@ -530,81 +618,143 @@ class ChiefAgent:
             await self.supervisor.stop()
             return {"status": "ok", "summary": "Stopped live stream ingestion supervisor."}
 
-        session = get_session(get_engine())
-        try:
-            if action == "list_active":
-                rows = (
-                    session.query(Channel)
-                    .filter(Channel.is_active.is_(True))
-                    .order_by(Channel.is_pinned_rt.desc(), Channel.health_score.desc())
-                    .all()
-                )
-                return {
-                    "count": len(rows),
-                    "summary": f"{len(rows)} active channels",
-                    "channels": [r.to_dict() for r in rows],
-                }
+        def _streams_db_sync() -> tuple[bool, dict[str, Any]]:
+            session = get_session(get_engine())
+            try:
+                if action == "list_active":
+                    rows = (
+                        session.query(Channel)
+                        .filter(Channel.is_active.is_(True))
+                        .order_by(Channel.is_pinned_rt.desc(), Channel.health_score.desc())
+                        .all()
+                    )
+                    return False, {
+                        "count": len(rows),
+                        "summary": f"{len(rows)} active channels",
+                        "channels": [r.to_dict() for r in rows],
+                    }
 
-            if action == "search_catalog":
-                q = session.query(Channel)
-                if args.get("country"):
-                    q = q.filter(Channel.country == str(args["country"]).upper())
-                if args.get("language"):
-                    lang_sub = str(args["language"]).lower()
-                    q = q.filter(Channel.languages_json.contains(lang_sub))
-                if args.get("search"):
-                    s = f"%{args['search']}%"
-                    q = q.filter((Channel.name.ilike(s)) | (Channel.region.ilike(s)))
-                rows = q.order_by(Channel.is_active.desc(), Channel.health_score.desc()).limit(30).all()
-                return {
-                    "count": len(rows),
-                    "summary": f"Found {len(rows)} channels matching query",
-                    "channels": [r.to_dict() for r in rows],
-                }
+                if action == "list_baskets":
+                    baskets = list_baskets(session)
+                    return False, {
+                        "count": len(baskets),
+                        "summary": f"Loaded {len(baskets)} stream baskets",
+                        "baskets": baskets,
+                    }
 
-            if action in {"activate_channels", "deactivate_channels", "pin_realtime"}:
-                ids = args.get("channel_ids") or []
-                if not ids:
-                    return {"error": "Provide channel_ids"}
-                rows = session.query(Channel).filter(Channel.id.in_(ids)).all()
-                for r in rows:
-                    if action == "activate_channels":
-                        r.is_active = True
-                        r.consecutive_failures = 0
-                    elif action == "deactivate_channels":
-                        r.is_active = False
-                        r.is_pinned_rt = False
-                    elif action == "pin_realtime":
-                        r.is_active = True
-                        r.is_pinned_rt = True
-                session.commit()
-                await self.supervisor.trigger_reconcile()
-                return {
-                    "status": "ok",
-                    "summary": f"{action} applied to {len(rows)} channel(s)",
-                    "channels": [r.to_dict() for r in rows],
-                }
+                if action == "search_catalog":
+                    q = session.query(Channel)
+                    if args.get("country"):
+                        q = q.filter(Channel.country == str(args["country"]).upper())
+                    if args.get("categories"):
+                        req_cats = {str(c).lower() for c in args["categories"] if c}
+                        if len(req_cats) == 1:
+                            only_cat = next(iter(req_cats))
+                            q = q.filter(Channel.categories_json.contains(f'"{only_cat}"'))
+                    if args.get("search"):
+                        s = f"%{args['search']}%"
+                        q = q.filter(
+                            (Channel.name.ilike(s))
+                            | (Channel.region.ilike(s))
+                            | (Channel.network.ilike(s))
+                        )
+                    rows = q.order_by(Channel.is_active.desc(), Channel.health_score.desc()).limit(120).all()
+                    if args.get("language"):
+                        variants = expand_lang_variants(str(args["language"]))
+                        rows = [r for r in rows if set(r.languages) & variants]
+                    rows = rows[:30]
+                    return False, {
+                        "count": len(rows),
+                        "summary": f"Found {len(rows)} channels matching query",
+                        "channels": [r.to_dict() for r in rows],
+                    }
 
-            if action == "add_custom_stream":
-                cname = str(args.get("custom_name") or "").strip()
-                curl = str(args.get("custom_url") or "").strip()
-                if not cname or not curl:
-                    return {"error": "custom_name and custom_url are required"}
-                ch = add_custom_channel(
-                    session,
-                    name=cname,
-                    stream_url=curl,
-                    country=str(args.get("country") or "US"),
-                    language=str(args.get("language") or "eng"),
-                    activate=True,
-                )
-                await self.supervisor.trigger_reconcile()
-                return {
-                    "status": "ok",
-                    "summary": f"Added and activated custom stream '{ch.name}'",
-                    "channel": ch.to_dict(),
-                }
-        finally:
-            session.close()
+                if action in {"activate_channels", "deactivate_channels", "pin_realtime"}:
+                    ids = args.get("channel_ids") or []
+                    if not ids:
+                        return False, {"error": "Provide channel_ids"}
+                    rows = session.query(Channel).filter(Channel.id.in_(ids)).all()
+                    for r in rows:
+                        if action == "activate_channels":
+                            r.is_active = True
+                            r.consecutive_failures = 0
+                        elif action == "deactivate_channels":
+                            r.is_active = False
+                            r.is_pinned_rt = False
+                        elif action == "pin_realtime":
+                            r.is_active = True
+                            r.is_pinned_rt = True
+                    session.commit()
+                    return True, {
+                        "status": "ok",
+                        "summary": f"{action} applied to {len(rows)} channel(s)",
+                        "channels": [r.to_dict() for r in rows],
+                    }
 
-        return {"error": f"Unsupported stream action: {action}"}
+                if action == "apply_pack":
+                    pack_id = str(args.get("pack_id") or "global_english").strip()
+                    try:
+                        applied = apply_stream_pack(
+                            session,
+                            pack_id=pack_id,
+                            limit=self.settings.max_active_streams,
+                            replace_existing=True,
+                        )
+                    except ValueError as exc:
+                        return False, {"error": str(exc)}
+                    return True, {
+                        "status": "ok",
+                        "summary": f"Applied stream pack '{applied['label']}' ({applied['activated_count']} channels armed)",
+                        **applied,
+                    }
+
+                if action == "create_basket":
+                    b_name = str(args.get("basket_name") or "Custom Intelligence Basket").strip()
+                    basket = upsert_custom_basket(
+                        session,
+                        name=b_name,
+                        countries=args.get("countries"),
+                        languages=args.get("languages") or ([args["language"]] if args.get("language") else None),
+                        categories=args.get("categories") or ["news", "business", "legislative"],
+                        search_query=str(args.get("search") or ""),
+                        manual_channel_ids=args.get("channel_ids"),
+                        max_channels=self.settings.max_active_streams,
+                    )
+                    applied = apply_basket(
+                        session,
+                        basket_id=basket.id,
+                        limit_override=self.settings.max_active_streams,
+                        replace_existing=True,
+                    )
+                    return True, {
+                        "status": "ok",
+                        "summary": f"Created & armed basket '{basket.name}' ({applied['activated_count']} channels)",
+                        **applied,
+                    }
+
+                if action == "add_custom_stream":
+                    cname = str(args.get("custom_name") or "").strip()
+                    curl = str(args.get("custom_url") or "").strip()
+                    if not cname or not curl:
+                        return False, {"error": "custom_name and custom_url are required"}
+                    ch = add_custom_channel(
+                        session,
+                        name=cname,
+                        stream_url=curl,
+                        country=str(args.get("country") or "US"),
+                        language=str(args.get("language") or "eng"),
+                        activate=True,
+                    )
+                    return True, {
+                        "status": "ok",
+                        "summary": f"Added and activated custom stream '{ch.name}'",
+                        "channel": ch.to_dict(),
+                    }
+                return False, {"error": f"Unsupported stream action: {action}"}
+            finally:
+                session.close()
+
+        needs_reconcile, out = await run_db(_streams_db_sync)
+        if needs_reconcile:
+            await self.supervisor.trigger_reconcile()
+        return out

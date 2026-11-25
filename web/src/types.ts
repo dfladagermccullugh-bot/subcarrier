@@ -1,7 +1,46 @@
+export interface StreamBasketItem {
+  id: string;
+  name: string;
+  description: string;
+  is_builtin: boolean;
+  is_active_basket: boolean;
+  countries: string[];
+  languages: string[];
+  categories: string[];
+  excluded_categories: string[];
+  search_query: string;
+  manual_channel_ids: string[];
+  excluded_channel_ids: string[];
+  max_channels: number;
+  auto_infill: boolean | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RetentionSnapshot {
+  running: boolean;
+  interval_min: number;
+  audit_retention_hours: number;
+  pulse_retention_hours: number;
+  total_pruned_pulses: number;
+  total_pruned_audits: number;
+  db_size_mb: number;
+  wal_size_mb: number;
+  last_run?: {
+    ran_at: string;
+    pruned_audits: number;
+    pruned_pulses: number;
+    remaining_pulses: number;
+    hourly_rollup_rows: number;
+  } | null;
+}
+
 export interface SystemStatus {
   ingestion_running: boolean;
   active_workers: number;
   max_active_streams: number;
+  auto_infill_benched?: boolean;
+  active_basket?: StreamBasketItem | null;
   active_channels_count: number;
   catalog_channels_count: number;
   pulses_total: number;
@@ -9,6 +48,7 @@ export interface SystemStatus {
   pulses_per_min: number;
   active_missions_count: number;
   total_hits_count: number;
+  unacknowledged_alerts_count?: number;
   llm_configured: boolean;
   chief_model: string;
   triage_model: string;
@@ -25,6 +65,7 @@ export interface SystemStatus {
       }
     >;
   };
+  retention?: RetentionSnapshot;
   stream_states: Record<
     string,
     {
@@ -46,6 +87,9 @@ export interface ChannelItem {
   region: string | null;
   languages: string[];
   category: string;
+  categories?: string[];
+  network?: string | null;
+  source_tier?: string;
   stream_urls: string[];
   is_geo_blocked: boolean;
   is_active: boolean;
@@ -57,6 +101,14 @@ export interface ChannelItem {
   last_ok_at: string | null;
   last_error: string | null;
   runtime_state?: string;
+}
+
+export interface CatalogFacets {
+  total_non_geoblocked: number;
+  categories: { id: string; label: string; count: number; is_osint: boolean }[];
+  languages: { code: string; label: string; count: number }[];
+  countries: { code: string; count: number }[];
+  regions: { code: string; count: number }[];
 }
 
 export interface TranscriptPulse {
@@ -77,6 +129,14 @@ export interface TranscriptPulse {
   search_score?: number;
 }
 
+export interface SignalClusterFramingNote {
+  channel: string;
+  country: string;
+  sentiment: string;
+  stance: string;
+  ts: string;
+}
+
 export interface SignalCluster {
   id: string;
   mission_id: string;
@@ -91,6 +151,8 @@ export interface SignalCluster {
   channel_diversity: number;
   velocity_score: number;
   dominant_sentiment: string;
+  framing_notes?: SignalClusterFramingNote[];
+  novelty_score?: number;
 }
 
 export interface SignalHit {
@@ -114,6 +176,50 @@ export interface SignalHit {
   created_at: string | null;
 }
 
+export interface BaselineTimelinePoint {
+  hour: string;
+  pulses: number;
+  hits: number;
+  share_pct: number;
+}
+
+export interface BaselineMovement {
+  window_mode: "live_1h" | "last_active_1h";
+  anchor_at: string;
+  regime_state: "breakout" | "surging" | "elevated" | "steady" | "cooling" | "quiet";
+  movement_summary: string;
+  hits_1h: number;
+  pulses_1h: number;
+  share_1h_pct: number;
+  share_baseline_pct: number;
+  share_delta_pct: number;
+  fold_change: number;
+  z_score: number;
+  unique_channels_1h: number;
+  unique_countries_1h: number;
+  baseline_hits_24h: number;
+  tone_js_divergence: number;
+  critical_pct_1h: number;
+  critical_shift_pct: number;
+  poles_1h: { critical: number; neutral: number; supportive: number };
+  timeline: BaselineTimelinePoint[];
+}
+
+export interface SignalAlertItem {
+  id: number;
+  mission_id: string;
+  mission_title: string;
+  alert_type: string;
+  regime_state: string;
+  severity: string;
+  headline: string;
+  detail: string;
+  metrics?: Record<string, unknown>;
+  acknowledged: boolean;
+  webhook_sent: boolean;
+  created_at: string | null;
+}
+
 export interface MissionItem {
   id: string;
   title: string;
@@ -123,6 +229,7 @@ export interface MissionItem {
     countries?: string[];
     channel_ids?: string[];
     languages?: string[];
+    categories?: string[];
   };
   bm25_keywords: string[];
   exemplar_phrases: string[];
@@ -131,6 +238,7 @@ export interface MissionItem {
   cluster_count: number;
   created_at: string | null;
   updated_at: string | null;
+  baseline?: BaselineMovement;
   clusters?: SignalCluster[];
   recent_hits?: SignalHit[];
 }
@@ -166,4 +274,32 @@ export interface KeysStatus {
   embedding_model: string;
   enable_jev_gate: boolean;
   max_active_streams: number;
+  auto_infill_benched?: boolean;
+  alert_webhook_url?: { configured: boolean; hint: string };
+  pulse_retention_hours?: number;
+}
+
+export interface StreamPackItem {
+  id: string;
+  label: string;
+  description: string;
+  languages: string[];
+}
+
+export interface ProbeChannelResult {
+  id: string;
+  name: string;
+  country: string;
+  ok: boolean;
+  elapsed_sec: number;
+  speech_ratio: number;
+  error?: string | null;
+}
+
+export interface ProbeSummary {
+  probed_count: number;
+  live_count: number;
+  dead_count: number;
+  benched_count: number;
+  results: ProbeChannelResult[];
 }

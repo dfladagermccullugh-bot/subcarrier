@@ -1,26 +1,48 @@
-import { Pause, Volume2 } from "lucide-react";
+import { Pause, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 export function AudioClipButton({ url, label = "Play Proof" }: { url: string | null; label?: string }) {
   const [playing, setPlaying] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
+    setPlaying(false);
+    setUnavailable(false);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
     return () => {
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
       }
     };
-  }, []);
+  }, [url]);
 
   if (!url) return null;
+
+  if (unavailable) {
+    return (
+      <span
+        title="Ephemeral audio clip rotated out of ring buffer"
+        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[11px] text-zinc-500"
+      >
+        <VolumeX className="h-3 w-3" />
+        <span>Clip Rotated</span>
+      </span>
+    );
+  }
 
   const toggle = () => {
     if (!audioRef.current) {
       const a = new Audio(url);
       a.onended = () => setPlaying(false);
-      a.onerror = () => setPlaying(false);
+      a.onerror = () => {
+        setPlaying(false);
+        setUnavailable(true);
+      };
       audioRef.current = a;
     }
     if (playing) {
@@ -28,7 +50,13 @@ export function AudioClipButton({ url, label = "Play Proof" }: { url: string | n
       audioRef.current.currentTime = 0;
       setPlaying(false);
     } else {
-      audioRef.current.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+      audioRef.current
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => {
+          setPlaying(false);
+          setUnavailable(true);
+        });
     }
   };
 

@@ -44,6 +44,8 @@ class EmbeddingClient:
 
         if self.settings.openrouter_api_key:
             try:
+                if self._http.is_closed:
+                    self._http = httpx.AsyncClient(timeout=20.0)
                 body: dict[str, Any] = {
                     "model": model,
                     "input": cleaned,

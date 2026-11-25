@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 from sqlalchemy import (
     Boolean,
@@ -13,6 +16,7 @@ from sqlalchemy import (
     LargeBinary,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     text as sql_text,
@@ -40,6 +44,9 @@ class Channel(Base):
     region: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
     languages_json: Mapped[str] = mapped_column(Text, default="[]")
     category: Mapped[str] = mapped_column(String(64), index=True, default="news")
+    categories_json: Mapped[str] = mapped_column(Text, default="[]")
+    network: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    source_tier: Mapped[str] = mapped_column(String(32), default="general")
     stream_urls_json: Mapped[str] = mapped_column(Text, default="[]")
     is_geo_blocked: Mapped[bool] = mapped_column(Boolean, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, index=True, default=False)
@@ -60,6 +67,16 @@ class Channel(Base):
             return []
 
     @property
+    def categories(self) -> list[str]:
+        try:
+            parsed = json.loads(self.categories_json or "[]")
+            if isinstance(parsed, list) and parsed:
+                return [str(c) for c in parsed if c]
+        except Exception:
+            pass
+        return [self.category] if self.category else ["general"]
+
+    @property
     def stream_urls(self) -> list[str]:
         try:
             return json.loads(self.stream_urls_json or "[]")
@@ -74,6 +91,9 @@ class Channel(Base):
             "region": self.region,
             "languages": self.languages,
             "category": self.category,
+            "categories": self.categories,
+            "network": self.network,
+            "source_tier": self.source_tier or "general",
             "stream_urls": self.stream_urls,
             "is_geo_blocked": self.is_geo_blocked,
             "is_active": self.is_active,
@@ -196,6 +216,7 @@ class SignalCluster(Base):
     velocity_score: Mapped[float] = mapped_column(Float, default=1.0)
     dominant_sentiment: Mapped[str] = mapped_column(String(32), default="neutral")
     framing_notes_json: Mapped[str] = mapped_column(Text, default="[]")
+    novelty_score: Mapped[float] = mapped_column(Float, default=1.0)
     centroid_embedding_blob: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
 
     def to_dict(self) -> dict[str, Any]:
@@ -222,6 +243,7 @@ class SignalCluster(Base):
             "velocity_score": round(self.velocity_score, 2),
             "dominant_sentiment": self.dominant_sentiment,
             "framing_notes": framing_notes,
+            "novelty_score": round(float(self.novelty_score if self.novelty_score is not None else 1.0), 3),
         }
 
 
@@ -310,10 +332,170 @@ class PrefilterAudit(Base):
     bm25_matched: Mapped[bool] = mapped_column(Boolean, default=False)
     cosine_max: Mapped[float] = mapped_column(Float, default=0.0)
     passed: Mapped[bool] = mapped_column(Boolean, index=True, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True, default=utcnow)
+
+
+class StreamBasket(Base):
+    __tablename__ = "stream_baskets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active_basket: Mapped[bool] = mapped_column(Boolean, index=True, default=False)
+    countries_json: Mapped[str] = mapped_column(Text, default="[]")
+    languages_json: Mapped[str] = mapped_column(Text, default="[]")
+    categories_json: Mapped[str] = mapped_column(Text, default="[]")
+    excluded_categories_json: Mapped[str] = mapped_column(Text, default="[]")
+    search_query: Mapped[str] = mapped_column(String(255), default="")
+    manual_channel_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    excluded_channel_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    max_channels: Mapped[int] = mapped_column(Integer, default=25)
+    auto_infill: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    @staticmethod
+    def _load_list(raw: str) -> list[str]:
+        try:
+            val = json.loads(raw or "[]")
+            return [str(x) for x in val if x] if isinstance(val, list) else []
+        except Exception:
+            return []
+
+    @property
+    def countries(self) -> list[str]:
+        return self._load_list(self.countries_json)
+
+    @property
+    def languages(self) -> list[str]:
+        return self._load_list(self.languages_json)
+
+    @property
+    def categories(self) -> list[str]:
+        return self._load_list(self.categories_json)
+
+    @property
+    def excluded_categories(self) -> list[str]:
+        return self._load_list(self.excluded_categories_json)
+
+    @property
+    def manual_channel_ids(self) -> list[str]:
+        return self._load_list(self.manual_channel_ids_json)
+
+    @property
+    def excluded_channel_ids(self) -> list[str]:
+        return self._load_list(self.excluded_channel_ids_json)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "is_builtin": self.is_builtin,
+            "is_active_basket": self.is_active_basket,
+            "countries": self.countries,
+            "languages": self.languages,
+            "categories": self.categories,
+            "excluded_categories": self.excluded_categories,
+            "search_query": self.search_query or "",
+            "manual_channel_ids": self.manual_channel_ids,
+            "excluded_channel_ids": self.excluded_channel_ids,
+            "max_channels": self.max_channels,
+            "auto_infill": self.auto_infill,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class HourlyChannelRollup(Base):
+    __tablename__ = "hourly_channel_rollups"
+    __table_args__ = (UniqueConstraint("bucket_hour", "channel_id", name="uq_hourly_ch_rollup"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bucket_hour: Mapped[datetime] = mapped_column(DateTime, index=True)
+    channel_id: Mapped[str] = mapped_column(String(64), index=True)
+    country: Mapped[str] = mapped_column(String(8), index=True, default="")
+    lang_src: Mapped[str] = mapped_column(String(16), index=True, default="en")
+    category: Mapped[str] = mapped_column(String(64), default="news")
+    pulse_count: Mapped[int] = mapped_column(Integer, default=0)
+    speech_duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class HourlyMissionRollup(Base):
+    __tablename__ = "hourly_mission_rollups"
+    __table_args__ = (UniqueConstraint("bucket_hour", "mission_id", name="uq_hourly_msn_rollup"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bucket_hour: Mapped[datetime] = mapped_column(DateTime, index=True)
+    mission_id: Mapped[str] = mapped_column(String(64), index=True)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    unique_channels_json: Mapped[str] = mapped_column(Text, default="[]")
+    sentiment_counts_json: Mapped[str] = mapped_column(Text, default="{}")
+    stance_counts_json: Mapped[str] = mapped_column(Text, default="{}")
+    severity_counts_json: Mapped[str] = mapped_column(Text, default="{}")
+    avg_relevance: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class SignalAlert(Base):
+    __tablename__ = "signal_alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mission_id: Mapped[str] = mapped_column(String(64), index=True)
+    mission_title: Mapped[str] = mapped_column(String(255))
+    alert_type: Mapped[str] = mapped_column(String(48), index=True)
+    regime_state: Mapped[str] = mapped_column(String(32), default="steady")
+    severity: Mapped[str] = mapped_column(String(32), default="high")
+    headline: Mapped[str] = mapped_column(String(255))
+    detail: Mapped[str] = mapped_column(Text, default="")
+    metrics_json: Mapped[str] = mapped_column(Text, default="{}")
+    acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
+    webhook_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True, default=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        try:
+            metrics = json.loads(self.metrics_json or "{}")
+        except Exception:
+            metrics = {}
+        return {
+            "id": self.id,
+            "mission_id": self.mission_id,
+            "mission_title": self.mission_title,
+            "alert_type": self.alert_type,
+            "regime_state": self.regime_state,
+            "severity": self.severity,
+            "headline": self.headline,
+            "detail": self.detail,
+            "metrics": metrics,
+            "acknowledged": self.acknowledged,
+            "webhook_sent": self.webhook_sent,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
 
 
 _ENGINE_CACHE: dict[str, Engine] = {}
+
+
+def _ensure_schema_migrations(engine: Engine) -> None:
+    with engine.begin() as conn:
+        ch_cols = {row[1] for row in conn.execute(sql_text("PRAGMA table_info(channels)")).fetchall()}
+        if "categories_json" not in ch_cols:
+            conn.execute(sql_text("ALTER TABLE channels ADD COLUMN categories_json TEXT DEFAULT '[]'"))
+        if "network" not in ch_cols:
+            conn.execute(sql_text("ALTER TABLE channels ADD COLUMN network VARCHAR(128)"))
+        if "source_tier" not in ch_cols:
+            conn.execute(sql_text("ALTER TABLE channels ADD COLUMN source_tier VARCHAR(32) DEFAULT 'general'"))
+
+        cl_cols = {row[1] for row in conn.execute(sql_text("PRAGMA table_info(signal_clusters)")).fetchall()}
+        if "novelty_score" not in cl_cols:
+            conn.execute(sql_text("ALTER TABLE signal_clusters ADD COLUMN novelty_score FLOAT DEFAULT 1.0"))
+
+        conn.execute(
+            sql_text(
+                "CREATE INDEX IF NOT EXISTS ix_prefilter_audits_created_at ON prefilter_audits (created_at)"
+            )
+        )
 
 
 def _ensure_fts5(engine: Engine) -> None:
@@ -385,10 +567,11 @@ def get_engine(db_path: Optional[Path] = None) -> Engine:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA busy_timeout=15000")
         cursor.close()
 
     Base.metadata.create_all(engine)
+    _ensure_schema_migrations(engine)
     _ensure_fts5(engine)
     _ENGINE_CACHE[key] = engine
     return engine
@@ -398,3 +581,15 @@ def get_session(engine: Optional[Engine] = None) -> Session:
     if engine is None:
         engine = get_engine()
     return sessionmaker(bind=engine, expire_on_commit=False)()
+
+
+_T = TypeVar("_T")
+_DB_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sqlite-db")
+
+
+async def run_db(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Execute synchronous SQLite work on a bounded background thread pool off the main event loop."""
+    loop = asyncio.get_running_loop()
+    if kwargs:
+        return await loop.run_in_executor(_DB_EXECUTOR, functools.partial(fn, *args, **kwargs))
+    return await loop.run_in_executor(_DB_EXECUTOR, fn, *args)

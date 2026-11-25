@@ -1,4 +1,4 @@
-import { CheckCircle2, KeyRound, Sparkles, X, Zap } from "lucide-react";
+import { Bell, CheckCircle2, Database, KeyRound, ShieldCheck, Sparkles, X, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { KeysStatus } from "../types";
@@ -24,10 +24,16 @@ export function SettingsModal({
   const [decisionModel, setDecisionModel] = useState("");
   const [enableJev, setEnableJev] = useState(true);
   const [maxStreams, setMaxStreams] = useState(25);
+  const [autoInfill, setAutoInfill] = useState(false);
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [retentionHours, setRetentionHours] = useState(24);
+  const [compacting, setCompacting] = useState(false);
+  const [compactNote, setCompactNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (open) {
+      setCompactNote(null);
       api.getKeysStatus().then((s) => {
         setStatus(s);
         setChiefModel(s.chief_model);
@@ -36,6 +42,8 @@ export function SettingsModal({
         setDecisionModel(s.decision_model);
         setEnableJev(s.enable_jev_gate);
         setMaxStreams(s.max_active_streams);
+        setAutoInfill(Boolean(s.auto_infill_benched));
+        setRetentionHours(s.pulse_retention_hours || 24);
       });
     }
   }, [open]);
@@ -58,6 +66,19 @@ export function SettingsModal({
     setEnableJev(true);
   };
 
+  const handleCompactNow = async () => {
+    setCompacting(true);
+    try {
+      const res = await api.compactStorage();
+      setCompactNote(
+        `Rolled up ${res.hourly_rollup_rows} hourly baseline buckets • Pruned ${res.pruned_pulses} aged pulses & ${res.pruned_audits} audits • DB ${res.db_size_mb} MB`
+      );
+      onSaved();
+    } finally {
+      setCompacting(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -72,8 +93,11 @@ export function SettingsModal({
         synthesis_model: synthesisModel || undefined,
         triage_model: triageModel || undefined,
         decision_model: decisionModel || undefined,
-        enable_jev_gate: enableJev ? 1 : 0,
+        enable_jev_gate: enableJev,
         max_active_streams: maxStreams,
+        auto_infill_benched: autoInfill,
+        alert_webhook_url: webhookUrl || undefined,
+        pulse_retention_hours: retentionHours,
       });
       setStatus(updated);
       setOpenrouterKey("");
@@ -81,6 +105,7 @@ export function SettingsModal({
       setGroqKey("");
       setDeepgramKey("");
       setElevenlabsKey("");
+      setWebhookUrl("");
       onSaved();
       onClose();
     } finally {
@@ -103,7 +128,9 @@ export function SettingsModal({
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-emerald-400" />
-            <h2 className="text-base font-semibold text-white">API Providers & Pareto Model Routing</h2>
+            <h2 className="text-base font-semibold text-white">
+              API Providers, Data Purity & 24/7 Guardrails
+            </h2>
           </div>
           <button
             type="button"
@@ -114,7 +141,7 @@ export function SettingsModal({
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="space-y-4 p-5 max-h-[82vh] overflow-y-auto">
+        <form onSubmit={handleSave} className="space-y-4 p-5 max-h-[84vh] overflow-y-auto">
           {/* 1-Click Pareto Presets */}
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 space-y-2">
             <div className="text-[11px] font-mono uppercase tracking-wider text-zinc-400">
@@ -224,6 +251,88 @@ export function SettingsModal({
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white font-mono"
                 />
               </div>
+            </div>
+
+            {/* Stream Purity, Self-Healing, Retention & Regime-Shift Alerts */}
+            <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 space-y-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-emerald-400">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Stream Purity, Tiered 24/7 Retention & Baseline Movement Alerts
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoInfill}
+                  onChange={(e) => setAutoInfill(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div className="text-xs">
+                  <span className="font-semibold text-zinc-100">
+                    Auto-Infill Dead Stations (Strictly Scoped to Active Basket)
+                  </span>
+                  <p className="text-[11px] text-zinc-400">
+                    Off by default so uninvited stations never pollute your stream pool. When enabled, a failing station
+                    is only replaced by a standby channel matching your Basket's countries, languages, and OSINT themes
+                    (blocking shopping, religious, music, and entertainment channels).
+                  </p>
+                </div>
+              </label>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <label className="inline-flex items-center gap-1 text-xs font-medium text-zinc-200">
+                      <Bell className="h-3 w-3 text-amber-400" />
+                      Regime-Shift Webhook (Discord / Slack / JSON)
+                    </label>
+                    {badge(status?.alert_webhook_url)}
+                  </div>
+                  <input
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    placeholder="https://discord.com/api/webhooks/... (or 'clear')"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white font-mono"
+                  />
+                  <p className="mt-0.5 text-[10px] text-zinc-500">
+                    Fires only on baseline surges, cross-network breakouts, or major framing shifts.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="inline-flex items-center gap-1 text-xs font-medium text-zinc-200 mb-1">
+                    <Database className="h-3 w-3 text-sky-400" />
+                    Hot Firehose Retention (Hours)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={2}
+                      max={720}
+                      value={retentionHours}
+                      onChange={(e) => setRetentionHours(Number(e.target.value))}
+                      className="w-24 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={compacting}
+                      onClick={handleCompactNow}
+                      className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      {compacting ? "Compacting..." : "Rollup & Compact Now"}
+                    </button>
+                  </div>
+                  <p className="mt-0.5 text-[10px] text-zinc-500">
+                    Hourly baseline rollups & verified Mission hits/clips are kept forever.
+                  </p>
+                </div>
+              </div>
+
+              {compactNote && (
+                <div className="rounded border border-emerald-500/30 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-300">
+                  {compactNote}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-3 pt-2 border-t border-zinc-800 sm:grid-cols-2">

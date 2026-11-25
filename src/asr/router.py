@@ -9,6 +9,7 @@ import httpx
 from ..config import Settings, get_settings
 from .providers import (
     ASRResult,
+    deepgram_supports_hints,
     stream_soniox_realtime_chunk,
     transcribe_deepgram,
     transcribe_elevenlabs,
@@ -22,6 +23,7 @@ from .translator import translate_to_english
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 45.0
+PROVEN_PROVIDER_STRIKE_THRESHOLD = 3
 
 
 class ASRRouter:
@@ -41,13 +43,19 @@ class ASRRouter:
         await self._http.aclose()
 
     def _record_stat(self, provider: str, ok: bool) -> None:
-        entry = self._stats.setdefault(provider, {"ok": 0, "err": 0})
+        entry = self._stats.setdefault(provider, {"ok": 0, "err": 0, "consecutive_err": 0})
         if ok:
             entry["ok"] += 1
+            entry["consecutive_err"] = 0
             self._cooldown_until.pop(provider, None)
         else:
             entry["err"] += 1
-            self._cooldown_until[provider] = time.monotonic() + COOLDOWN_SECONDS
+            entry["consecutive_err"] = entry.get("consecutive_err", 0) + 1
+            # Cold/unproven providers trip cooldown immediately on first error; proven providers
+            # (ok >= 5) require 3 consecutive failures so isolated network blips don't stampede 25 streams.
+            required_strikes = PROVEN_PROVIDER_STRIKE_THRESHOLD if entry["ok"] >= 5 else 1
+            if entry["consecutive_err"] >= required_strikes:
+                self._cooldown_until[provider] = time.monotonic() + COOLDOWN_SECONDS
 
     def status_summary(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -82,6 +90,9 @@ class ASRRouter:
         if not providers:
             return None
 
+        if self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=35.0)
+
         now = time.monotonic()
         healthy = [p for p in providers if self._cooldown_until.get(p, 0.0) <= now]
         ordered = healthy if healthy else providers  # Try anyway if all cooling down
@@ -106,7 +117,11 @@ class ASRRouter:
                 self._record_stat("soniox", False)
 
         if result is None:
+            has_multilingual_alt = any(p != "deepgram" for p in ordered)
             for prov in ordered:
+                if prov == "deepgram" and has_multilingual_alt and not deepgram_supports_hints(language_hints):
+                    # Route Arabic/Persian/Chinese/Hebrew channels directly to multilingual-capable providers
+                    continue
                 try:
                     if prov == "soniox":
                         result = await transcribe_soniox_async(

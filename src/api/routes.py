@@ -9,29 +9,48 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
 
+from ..agents.baseline import compute_mission_baseline_movement
 from ..agents.chief import ChiefAgent
 from ..agents.embeddings import EmbeddingClient
 from ..agents.mission_worker import MissionEngine
 from ..asr.router import ASRRouter
 from ..config import ROOT_DIR, Settings, get_settings
 from ..core.bus import get_event_bus
-from ..ingestion.supervisor import StreamSupervisor
-from ..storage.catalog import add_custom_channel, seed_catalog_if_empty
+from ..ingestion.supervisor import StreamSupervisor, probe_channel_stream
+from ..storage.catalog import (
+    NON_OSINT_CATEGORIES,
+    add_custom_channel,
+    apply_basket,
+    apply_stream_pack,
+    channel_matches_languages,
+    delete_custom_basket,
+    expand_lang_variants,
+    get_catalog_facets,
+    list_baskets,
+    list_stream_packs,
+    preview_basket_spec,
+    seed_catalog_if_empty,
+    upsert_custom_basket,
+)
 from ..storage.models import (
     Channel,
     ChatMessage,
     Mission,
+    SignalAlert,
     SignalCluster,
     SignalHit,
+    StreamBasket,
     TranscriptPulse,
     get_engine,
     get_session,
+    run_db,
 )
+from ..storage.retention import RetentionWorker, backfill_hourly_rollups_sync
 from ..storage.search import hybrid_search_pulses
 
 logger = logging.getLogger(__name__)
@@ -53,7 +72,9 @@ class AppRuntime:
             settings=self.settings,
             bus=self.bus,
             embedder=self.embedder,
+            live_channel_checker=lambda ch_id: ch_id in self.supervisor.active_channel_ids,
         )
+        self.retention_worker = RetentionWorker(self.settings)
         self.chief = ChiefAgent(
             mission_engine=self.mission_engine,
             supervisor=self.supervisor,
@@ -69,22 +90,29 @@ class AppRuntime:
         self.asr_router.settings = new_settings
         self.supervisor.settings = new_settings
         self.mission_engine.settings = new_settings
+        self.retention_worker.settings = new_settings
         self.chief.settings = new_settings
 
 
 runtime = AppRuntime()
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+def _seed_startup_catalog() -> None:
     engine = get_engine()
     session = get_session(engine)
     try:
         seed_catalog_if_empty(session)
+        backfill_hourly_rollups_sync(session)
     finally:
         session.close()
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await run_db(_seed_startup_catalog)
+
     await runtime.mission_engine.start()
+    await runtime.retention_worker.start()
     if runtime.settings.auto_start_ingestion and runtime.settings.configured_asr_providers():
         await runtime.supervisor.start()
     else:
@@ -94,6 +122,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await runtime.supervisor.stop()
+        await runtime.retention_worker.stop()
         await runtime.mission_engine.stop()
         await runtime.chief.close()
         await runtime.asr_router.close()
@@ -132,11 +161,46 @@ class CreateMissionRequest(BaseModel):
     countries: Optional[list[str]] = None
     channel_ids: Optional[list[str]] = None
     languages: Optional[list[str]] = None
+    categories: Optional[list[str]] = None
 
 
 class UpdateMissionRequest(BaseModel):
     status: Optional[str] = None
     title: Optional[str] = None
+    channel_scope: Optional[dict[str, Any]] = None
+
+
+class UpsertBasketRequest(BaseModel):
+    id: Optional[str] = None
+    name: str
+    description: str = ""
+    countries: Optional[list[str]] = None
+    languages: Optional[list[str]] = None
+    categories: Optional[list[str]] = None
+    excluded_categories: Optional[list[str]] = None
+    search_query: str = ""
+    manual_channel_ids: Optional[list[str]] = None
+    excluded_channel_ids: Optional[list[str]] = None
+    max_channels: int = 25
+    auto_infill: Optional[bool] = None
+    activate_now: bool = True
+
+
+class PreviewBasketRequest(BaseModel):
+    countries: Optional[list[str]] = None
+    languages: Optional[list[str]] = None
+    categories: Optional[list[str]] = None
+    excluded_categories: Optional[list[str]] = None
+    search_query: str = ""
+    manual_channel_ids: Optional[list[str]] = None
+    excluded_channel_ids: Optional[list[str]] = None
+    limit: int = 25
+
+
+class AckAlertsRequest(BaseModel):
+    alert_id: Optional[int] = None
+    mission_id: Optional[str] = None
+    acknowledge_all: bool = False
 
 
 class UpdateChannelRequest(BaseModel):
@@ -153,6 +217,22 @@ class AddCustomChannelRequest(BaseModel):
     region: Optional[str] = None
 
 
+class ApplyPackRequest(BaseModel):
+    replace_existing: bool = True
+    limit: Optional[int] = None
+
+
+class ProbeChannelsRequest(BaseModel):
+    channel_ids: Optional[list[str]] = None
+    probe_sec: float = 5.0
+    timeout_sec: float = 10.0
+    auto_bench_dead: bool = False
+
+
+class SynthesizeMissionRequest(BaseModel):
+    rescan_minutes: int = 0
+
+
 class UpdateKeysRequest(BaseModel):
     openrouter_api_key: Optional[str] = None
     soniox_api_key: Optional[str] = None
@@ -166,6 +246,9 @@ class UpdateKeysRequest(BaseModel):
     embedding_model: Optional[str] = None
     enable_jev_gate: Optional[bool] = None
     max_active_streams: Optional[int] = None
+    auto_infill_benched: Optional[bool] = None
+    alert_webhook_url: Optional[str] = None
+    pulse_retention_hours: Optional[int] = None
 
 
 # --- Endpoints ---
@@ -203,12 +286,25 @@ def system_status() -> dict[str, Any]:
             session.query(func.count(Mission.id)).filter(Mission.status == "active").scalar() or 0
         )
         total_hits = session.query(func.count(SignalHit.id)).scalar() or 0
+        unacked_alerts = (
+            session.query(func.count(SignalAlert.id))
+            .filter(SignalAlert.acknowledged.is_(False))
+            .scalar()
+            or 0
+        )
+        active_basket_row = (
+            session.query(StreamBasket)
+            .filter(StreamBasket.is_active_basket.is_(True))
+            .first()
+        )
 
         sup = runtime.supervisor.status_snapshot()
         return {
             "ingestion_running": sup["running"],
             "active_workers": sup["active_workers"],
             "max_active_streams": sup["max_active_streams"],
+            "auto_infill_benched": runtime.settings.auto_infill_benched,
+            "active_basket": active_basket_row.to_dict() if active_basket_row else None,
             "active_channels_count": int(active_channels),
             "catalog_channels_count": int(total_channels),
             "pulses_total": int(pulses_total),
@@ -216,10 +312,12 @@ def system_status() -> dict[str, Any]:
             "pulses_per_min": round(int(pulses_5m) / 5.0, 2),
             "active_missions_count": int(active_missions),
             "total_hits_count": int(total_hits),
+            "unacknowledged_alerts_count": int(unacked_alerts),
             "llm_configured": bool(runtime.settings.openrouter_api_key),
             "chief_model": runtime.settings.chief_model,
             "triage_model": runtime.settings.triage_model,
             "asr": sup["asr"],
+            "retention": runtime.retention_worker.status_snapshot(),
             "stream_states": sup["streams"],
         }
     finally:
@@ -248,8 +346,12 @@ async def stop_ingestion() -> dict[str, Any]:
 def list_channels(
     active_only: bool = False,
     country: Optional[str] = None,
+    countries: Optional[str] = None,
     language: Optional[str] = None,
+    languages: Optional[str] = None,
     category: Optional[str] = None,
+    categories: Optional[str] = None,
+    exclude_non_osint: bool = False,
     search: Optional[str] = None,
     limit: int = Query(60, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -259,28 +361,76 @@ def list_channels(
         q = session.query(Channel)
         if active_only:
             q = q.filter(Channel.is_active.is_(True))
-        if country:
-            q = q.filter(Channel.country == country.upper().strip())
-        if language:
-            q = q.filter(Channel.languages_json.contains(language.lower().strip()))
-        if category:
-            q = q.filter(Channel.category == category.lower().strip())
+
+        country_list = [
+            c.strip().upper()
+            for raw in (countries or country or "").split(",")
+            for c in [raw]
+            if c.strip()
+        ]
+        if len(country_list) == 1:
+            q = q.filter(Channel.country == country_list[0])
+        elif len(country_list) > 1:
+            q = q.filter(Channel.country.in_(country_list))
+
+        if exclude_non_osint:
+            q = q.filter(~Channel.category.in_(list(NON_OSINT_CATEGORIES)))
+
         if search:
             pat = f"%{search.strip()}%"
-            q = q.filter((Channel.name.ilike(pat)) | (Channel.region.ilike(pat)) | (Channel.country.ilike(pat)))
-
-        total = q.count()
-        rows = (
-            q.order_by(
-                Channel.is_active.desc(),
-                Channel.is_pinned_rt.desc(),
-                Channel.health_score.desc(),
-                Channel.name.asc(),
+            q = q.filter(
+                (Channel.name.ilike(pat))
+                | (Channel.region.ilike(pat))
+                | (Channel.country.ilike(pat))
+                | (Channel.network.ilike(pat))
             )
-            .offset(offset)
-            .limit(limit)
-            .all()
-        )
+
+        lang_list = [
+            l.strip().lower()
+            for raw in (languages or language or "").split(",")
+            for l in [raw]
+            if l.strip()
+        ]
+        cat_list = {
+            c.strip().lower()
+            for raw in (categories or category or "").split(",")
+            for c in [raw]
+            if c.strip()
+        }
+
+        if not lang_list and not cat_list:
+            total = q.count()
+            rows = (
+                q.order_by(
+                    Channel.is_active.desc(),
+                    Channel.is_pinned_rt.desc(),
+                    Channel.health_score.desc(),
+                    Channel.name.asc(),
+                )
+                .offset(offset)
+                .limit(limit)
+                .all()
+            )
+        else:
+            candidates = (
+                q.order_by(
+                    Channel.is_active.desc(),
+                    Channel.is_pinned_rt.desc(),
+                    Channel.health_score.desc(),
+                    Channel.name.asc(),
+                )
+                .all()
+            )
+            filtered = []
+            for ch in candidates:
+                if lang_list and not channel_matches_languages(ch.languages, lang_list):
+                    continue
+                if cat_list and not ({c.lower() for c in ch.categories} & cat_list):
+                    continue
+                filtered.append(ch)
+            total = len(filtered)
+            rows = filtered[offset : offset + limit]
+
         live_states = runtime.supervisor.status_snapshot()["streams"]
         items = []
         for r in rows:
@@ -294,27 +444,154 @@ def list_channels(
         session.close()
 
 
-@app.patch("/api/channels/{channel_id}")
-async def update_channel(channel_id: str, req: UpdateChannelRequest) -> dict[str, Any]:
+@app.get("/api/channels/facets")
+def get_channel_facets_endpoint() -> dict[str, Any]:
     session = get_session(get_engine())
     try:
-        ch = session.get(Channel, channel_id)
-        if not ch:
-            raise HTTPException(status_code=404, detail="Channel not found")
-        if req.is_active is not None:
-            ch.is_active = req.is_active
-            if req.is_active:
-                ch.consecutive_failures = 0
-            else:
-                ch.is_pinned_rt = False
-        if req.is_pinned_rt is not None:
-            ch.is_pinned_rt = req.is_pinned_rt
-            if req.is_pinned_rt:
-                ch.is_active = True
-        session.commit()
-        out = ch.to_dict()
+        return get_catalog_facets(session)
     finally:
         session.close()
+
+
+@app.get("/api/channels/baskets")
+def get_baskets_endpoint() -> dict[str, Any]:
+    session = get_session(get_engine())
+    try:
+        return {"items": list_baskets(session)}
+    finally:
+        session.close()
+
+
+@app.post("/api/channels/baskets/preview")
+def preview_basket_endpoint(req: PreviewBasketRequest) -> dict[str, Any]:
+    session = get_session(get_engine())
+    try:
+        return preview_basket_spec(
+            session=session,
+            countries=req.countries,
+            languages=req.languages,
+            categories=req.categories,
+            excluded_categories=req.excluded_categories,
+            search_query=req.search_query,
+            manual_channel_ids=req.manual_channel_ids,
+            excluded_channel_ids=req.excluded_channel_ids,
+            limit=max(1, min(100, req.limit)),
+        )
+    finally:
+        session.close()
+
+
+@app.post("/api/channels/baskets")
+async def save_basket_endpoint(req: UpsertBasketRequest) -> dict[str, Any]:
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="Basket name cannot be empty")
+
+    def _save_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            basket = upsert_custom_basket(
+                session=session,
+                name=req.name,
+                description=req.description,
+                basket_id=req.id,
+                countries=req.countries,
+                languages=req.languages,
+                categories=req.categories,
+                excluded_categories=req.excluded_categories,
+                search_query=req.search_query,
+                manual_channel_ids=req.manual_channel_ids,
+                excluded_channel_ids=req.excluded_channel_ids,
+                max_channels=req.max_channels,
+                auto_infill=req.auto_infill,
+            )
+            if req.activate_now:
+                applied = apply_basket(
+                    session=session,
+                    basket_id=basket.id,
+                    limit_override=basket.max_channels,
+                    replace_existing=True,
+                )
+                return {"basket": basket.to_dict(), "applied": applied}
+            return {"basket": basket.to_dict(), "applied": None}
+        finally:
+            session.close()
+
+    res = await run_db(_save_sync)
+    if req.activate_now:
+        await runtime.supervisor.trigger_reconcile()
+    return res
+
+
+@app.post("/api/channels/baskets/{basket_id}/apply")
+async def apply_basket_endpoint(
+    basket_id: str,
+    req: Optional[ApplyPackRequest] = None,
+) -> dict[str, Any]:
+    limit = req.limit if (req and req.limit) else None
+    replace_existing = req.replace_existing if req is not None else True
+
+    def _apply_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            return apply_basket(
+                session=session,
+                basket_id=basket_id,
+                limit_override=limit,
+                replace_existing=replace_existing,
+            )
+        finally:
+            session.close()
+
+    try:
+        out = await run_db(_apply_sync)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    await runtime.supervisor.trigger_reconcile()
+    return out
+
+
+@app.delete("/api/channels/baskets/{basket_id}")
+async def delete_basket_endpoint(basket_id: str) -> dict[str, Any]:
+    def _del_sync() -> bool:
+        session = get_session(get_engine())
+        try:
+            return delete_custom_basket(session, basket_id)
+        finally:
+            session.close()
+
+    ok = await run_db(_del_sync)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Custom basket not found (built-in presets cannot be deleted)")
+    return {"status": "deleted", "id": basket_id}
+
+
+@app.patch("/api/channels/{channel_id}")
+async def update_channel(channel_id: str, req: UpdateChannelRequest) -> dict[str, Any]:
+    def _update_sync() -> Optional[dict[str, Any]]:
+        session = get_session(get_engine())
+        try:
+            ch = session.get(Channel, channel_id)
+            if not ch:
+                return None
+            if req.is_active is not None:
+                ch.is_active = req.is_active
+                if req.is_active:
+                    ch.consecutive_failures = 0
+                else:
+                    ch.is_pinned_rt = False
+            if req.is_pinned_rt is not None:
+                ch.is_pinned_rt = req.is_pinned_rt
+                if req.is_pinned_rt:
+                    ch.is_active = True
+            session.commit()
+            return ch.to_dict()
+        finally:
+            session.close()
+
+    out = await run_db(_update_sync)
+    if out is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
 
     await runtime.supervisor.trigger_reconcile()
     return out
@@ -322,24 +599,143 @@ async def update_channel(channel_id: str, req: UpdateChannelRequest) -> dict[str
 
 @app.post("/api/channels/custom")
 async def create_custom_channel(req: AddCustomChannelRequest) -> dict[str, Any]:
-    session = get_session(get_engine())
-    try:
-        ch = add_custom_channel(
-            session=session,
-            name=req.name,
-            stream_url=req.stream_url,
-            country=req.country,
-            language=req.language,
-            category=req.category,
-            region=req.region,
-            activate=True,
-        )
-        out = ch.to_dict()
-    finally:
-        session.close()
+    def _create_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            ch = add_custom_channel(
+                session=session,
+                name=req.name,
+                stream_url=req.stream_url,
+                country=req.country,
+                language=req.language,
+                category=req.category,
+                region=req.region,
+                activate=True,
+            )
+            return ch.to_dict()
+        finally:
+            session.close()
 
+    out = await run_db(_create_sync)
     await runtime.supervisor.trigger_reconcile()
     return out
+
+
+@app.get("/api/channels/packs")
+def get_channel_packs() -> dict[str, Any]:
+    return {"items": list_stream_packs()}
+
+
+@app.post("/api/channels/packs/{pack_id}")
+async def activate_channel_pack(
+    pack_id: str,
+    req: Optional[ApplyPackRequest] = None,
+) -> dict[str, Any]:
+    limit = (req.limit if req and req.limit else None) or runtime.settings.max_active_streams
+    replace_existing = req.replace_existing if req is not None else True
+
+    def _apply_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            return apply_stream_pack(
+                session=session,
+                pack_id=pack_id,
+                limit=limit,
+                replace_existing=replace_existing,
+            )
+        finally:
+            session.close()
+
+    try:
+        result = await run_db(_apply_sync)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await runtime.supervisor.trigger_reconcile()
+    return result
+
+
+@app.post("/api/channels/probe")
+async def probe_channels_endpoint(req: Optional[ProbeChannelsRequest] = None) -> dict[str, Any]:
+    cfg = req or ProbeChannelsRequest()
+    probe_sec = max(2.0, min(10.0, cfg.probe_sec))
+    timeout_sec = max(4.0, min(20.0, cfg.timeout_sec))
+
+    def _load_targets_sync() -> list[tuple[str, str, str, list[str], list[str]]]:
+        session = get_session(get_engine())
+        try:
+            q = session.query(Channel)
+            if cfg.channel_ids:
+                q = q.filter(Channel.id.in_(cfg.channel_ids))
+            else:
+                q = q.filter(Channel.is_active.is_(True))
+            rows = (
+                q.order_by(Channel.is_pinned_rt.desc(), Channel.health_score.desc())
+                .limit(35)
+                .all()
+            )
+            return [(r.id, r.name, r.country, r.stream_urls, r.languages) for r in rows]
+        finally:
+            session.close()
+
+    targets = await run_db(_load_targets_sync)
+    if not targets:
+        return {"probed_count": 0, "live_count": 0, "dead_count": 0, "benched_count": 0, "results": []}
+
+    sem = asyncio.Semaphore(8)
+
+    async def _guarded_probe(spec: tuple[str, str, str, list[str], list[str]]) -> dict[str, Any]:
+        async with sem:
+            return await probe_channel_stream(
+                ch_id=spec[0],
+                ch_name=spec[1],
+                country=spec[2],
+                urls=spec[3],
+                langs=spec[4],
+                probe_sec=probe_sec,
+                timeout_sec=timeout_sec,
+            )
+
+    results = list(await asyncio.gather(*(_guarded_probe(t) for t in targets)))
+    by_id = {r["id"]: r for r in results}
+
+    def _save_probe_results_sync() -> int:
+        session = get_session(get_engine())
+        benched = 0
+        now = datetime.now(timezone.utc)
+        try:
+            rows = session.query(Channel).filter(Channel.id.in_(list(by_id.keys()))).all()
+            for row in rows:
+                res = by_id[row.id]
+                if res["ok"]:
+                    row.consecutive_failures = 0
+                    row.health_score = min(1.0, round(0.70 + 0.30 * float(res["speech_ratio"]), 3))
+                    row.last_ok_at = now
+                    row.last_error = None
+                else:
+                    row.consecutive_failures = (row.consecutive_failures or 0) + 1
+                    row.health_score = max(0.05, round(row.health_score * 0.6, 3))
+                    row.last_error = res.get("error") or "Probe failed"
+                    if cfg.auto_bench_dead and row.is_active and not row.is_pinned_rt:
+                        row.is_active = False
+                        benched += 1
+            session.commit()
+            return benched
+        finally:
+            session.close()
+
+    benched_count = await run_db(_save_probe_results_sync)
+    if benched_count > 0:
+        await runtime.supervisor.trigger_reconcile()
+
+    live_count = sum(1 for r in results if r["ok"])
+    return {
+        "probed_count": len(results),
+        "live_count": live_count,
+        "dead_count": len(results) - live_count,
+        "benched_count": benched_count,
+        "results": results,
+    }
 
 
 @app.get("/api/pulses")
@@ -350,31 +746,36 @@ async def get_pulses(
     minutes_back: int = Query(180, ge=5, le=10080),
     limit: int = Query(50, ge=1, le=200),
 ) -> dict[str, Any]:
-    session = get_session(get_engine())
-    try:
-        if query and query.strip():
-            q_vec = await runtime.embedder.embed_one(query.strip(), is_query=True)
-            items = hybrid_search_pulses(
-                session,
-                query_text=query.strip(),
-                query_vec_blob=q_vec,
-                minutes_back=minutes_back,
-                country=country,
-                channel_id=channel_id,
-                limit=limit,
-            )
-            return {"total": len(items), "items": items}
+    q_clean = query.strip() if query and query.strip() else None
+    q_vec = await runtime.embedder.embed_one(q_clean, is_query=True) if q_clean else None
 
-        since = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
-        q = session.query(TranscriptPulse).filter(TranscriptPulse.created_at >= since)
-        if channel_id:
-            q = q.filter(TranscriptPulse.channel_id == channel_id)
-        if country:
-            q = q.filter(TranscriptPulse.country == country.upper().strip())
-        rows = q.order_by(TranscriptPulse.id.desc()).limit(limit).all()
-        return {"total": len(rows), "items": [r.to_dict() for r in rows]}
-    finally:
-        session.close()
+    def _query_pulses_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            if q_clean:
+                items = hybrid_search_pulses(
+                    session,
+                    query_text=q_clean,
+                    query_vec_blob=q_vec,
+                    minutes_back=minutes_back,
+                    country=country,
+                    channel_id=channel_id,
+                    limit=limit,
+                )
+                return {"total": len(items), "items": items}
+
+            since = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
+            q = session.query(TranscriptPulse).filter(TranscriptPulse.created_at >= since)
+            if channel_id:
+                q = q.filter(TranscriptPulse.channel_id == channel_id)
+            if country:
+                q = q.filter(TranscriptPulse.country == country.upper().strip())
+            rows = q.order_by(TranscriptPulse.id.desc()).limit(limit).all()
+            return {"total": len(rows), "items": [r.to_dict() for r in rows]}
+        finally:
+            session.close()
+
+    return await run_db(_query_pulses_sync)
 
 
 @app.get("/api/missions")
@@ -403,6 +804,7 @@ def list_missions(status: Optional[str] = None) -> dict[str, Any]:
                 .limit(6)
                 .all()
             )
+            d["baseline"] = compute_mission_baseline_movement(session, m)
             d["clusters"] = [c.to_dict() for c in clusters]
             d["recent_hits"] = [h.to_dict() for h in recent_hits]
             result_items.append(d)
@@ -423,6 +825,8 @@ async def create_mission(req: CreateMissionRequest) -> dict[str, Any]:
         scope["channel_ids"] = req.channel_ids
     if req.languages:
         scope["languages"] = req.languages
+    if req.categories:
+        scope["categories"] = req.categories
     mission = await runtime.mission_engine.compile_and_create_mission(
         objective_prompt=req.objective_prompt,
         title=req.title,
@@ -453,6 +857,7 @@ def get_mission_detail(mission_id: str) -> dict[str, Any]:
             .all()
         )
         d = m.to_dict()
+        d["baseline"] = compute_mission_baseline_movement(session, m)
         d["clusters"] = [c.to_dict() for c in clusters]
         d["recent_hits"] = [h.to_dict() for h in hits]
         return d
@@ -462,20 +867,31 @@ def get_mission_detail(mission_id: str) -> dict[str, Any]:
 
 @app.patch("/api/missions/{mission_id}")
 async def update_mission(mission_id: str, req: UpdateMissionRequest) -> dict[str, Any]:
-    session = get_session(get_engine())
-    try:
-        m = session.get(Mission, mission_id)
-        if not m:
-            raise HTTPException(status_code=404, detail="Mission not found")
-        if req.status in {"active", "paused", "archived"}:
-            m.status = req.status
-        if req.title and req.title.strip():
-            m.title = req.title.strip()[:120]
-        m.updated_at = datetime.now(timezone.utc)
-        session.commit()
-        out = m.to_dict()
-    finally:
-        session.close()
+    import json as _json
+
+    def _update_mission_sync() -> Optional[dict[str, Any]]:
+        session = get_session(get_engine())
+        try:
+            m = session.get(Mission, mission_id)
+            if not m:
+                return None
+            if req.status in {"active", "paused", "archived"}:
+                m.status = req.status
+            if req.title and req.title.strip():
+                m.title = req.title.strip()[:120]
+            if req.channel_scope is not None:
+                m.channel_scope_json = _json.dumps(req.channel_scope)
+            m.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            d = m.to_dict()
+            d["baseline"] = compute_mission_baseline_movement(session, m)
+            return d
+        finally:
+            session.close()
+
+    out = await run_db(_update_mission_sync)
+    if out is None:
+        raise HTTPException(status_code=404, detail="Mission not found")
 
     await runtime.bus.publish("mission_updated", out)
     return out
@@ -483,20 +899,82 @@ async def update_mission(mission_id: str, req: UpdateMissionRequest) -> dict[str
 
 @app.delete("/api/missions/{mission_id}")
 async def delete_mission(mission_id: str) -> dict[str, Any]:
+    deleted = await runtime.mission_engine.delete_mission(mission_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    return {"status": "deleted", "id": mission_id}
+
+
+@app.post("/api/missions/{mission_id}/synthesize")
+async def synthesize_mission_brief(
+    mission_id: str,
+    req: Optional[SynthesizeMissionRequest] = None,
+) -> dict[str, Any]:
+    rescan = req.rescan_minutes if req is not None else 0
+    updated = await runtime.mission_engine.synthesize_brief_now(mission_id, rescan_minutes=rescan)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    return await run_db(get_mission_detail, mission_id)
+
+
+@app.get("/api/missions/{mission_id}/export")
+async def export_mission_dossier(mission_id: str, raw: bool = False):
+    exported = await runtime.mission_engine.export_dossier_markdown(mission_id)
+    if exported is None:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    filename, markdown_body = exported
+    if raw:
+        return PlainTextResponse(
+            content=markdown_body,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return {"filename": filename, "markdown": markdown_body}
+
+
+@app.get("/api/alerts")
+def list_signal_alerts(
+    mission_id: Optional[str] = None,
+    unacknowledged_only: bool = False,
+    limit: int = Query(30, ge=1, le=100),
+) -> dict[str, Any]:
     session = get_session(get_engine())
     try:
-        m = session.get(Mission, mission_id)
-        if not m:
-            raise HTTPException(status_code=404, detail="Mission not found")
-        session.query(SignalHit).filter(SignalHit.mission_id == mission_id).delete()
-        session.query(SignalCluster).filter(SignalCluster.mission_id == mission_id).delete()
-        session.delete(m)
-        session.commit()
+        q = session.query(SignalAlert).order_by(SignalAlert.created_at.desc())
+        if mission_id:
+            q = q.filter(SignalAlert.mission_id == mission_id)
+        if unacknowledged_only:
+            q = q.filter(SignalAlert.acknowledged.is_(False))
+        rows = q.limit(limit).all()
+        return {"total": len(rows), "items": [r.to_dict() for r in rows]}
     finally:
         session.close()
 
-    await runtime.bus.publish("mission_deleted", {"id": mission_id})
-    return {"status": "deleted", "id": mission_id}
+
+@app.post("/api/alerts/ack")
+async def acknowledge_signal_alerts(req: AckAlertsRequest) -> dict[str, Any]:
+    def _ack_sync() -> int:
+        session = get_session(get_engine())
+        try:
+            q = session.query(SignalAlert).filter(SignalAlert.acknowledged.is_(False))
+            if req.alert_id is not None:
+                q = q.filter(SignalAlert.id == req.alert_id)
+            elif req.mission_id:
+                q = q.filter(SignalAlert.mission_id == req.mission_id)
+            elif not req.acknowledge_all:
+                return 0
+            updated = q.update({SignalAlert.acknowledged: True}, synchronize_session=False)
+            session.commit()
+            return int(updated or 0)
+        finally:
+            session.close()
+
+    count = await run_db(_ack_sync)
+    return {"status": "ok", "acknowledged_count": count}
+
+
+@app.post("/api/storage/compact")
+async def trigger_storage_compaction() -> dict[str, Any]:
+    return await runtime.retention_worker.run_once()
 
 
 @app.get("/api/hits")
@@ -571,6 +1049,9 @@ def get_keys_status() -> dict[str, Any]:
         "embedding_model": s.embedding_model,
         "enable_jev_gate": s.enable_jev_gate,
         "max_active_streams": s.max_active_streams,
+        "auto_infill_benched": s.auto_infill_benched,
+        "alert_webhook_url": _mask_secret(s.alert_webhook_url),
+        "pulse_retention_hours": s.pulse_retention_hours,
     }
 
 
@@ -606,6 +1087,17 @@ def update_keys(req: UpdateKeysRequest) -> dict[str, Any]:
         updates["ENABLE_JEV_GATE"] = "true" if req.enable_jev_gate else "false"
     if req.max_active_streams is not None and req.max_active_streams > 0:
         updates["MAX_ACTIVE_STREAMS"] = str(req.max_active_streams)
+    if req.auto_infill_benched is not None:
+        updates["AUTO_INFILL_BENCHED"] = "true" if req.auto_infill_benched else "false"
+    if req.alert_webhook_url is not None:
+        # Allow clearing webhook URL by passing "clear" or setting a valid http(s) URL
+        w_clean = req.alert_webhook_url.strip()
+        if w_clean.lower() == "clear":
+            updates["ALERT_WEBHOOK_URL"] = ""
+        elif w_clean:
+            updates["ALERT_WEBHOOK_URL"] = w_clean
+    if req.pulse_retention_hours is not None and req.pulse_retention_hours >= 1:
+        updates["PULSE_RETENTION_HOURS"] = str(req.pulse_retention_hours)
 
     import os
 
@@ -638,7 +1130,8 @@ async def websocket_live(ws: WebSocket) -> None:
     await ws.accept()
     q = runtime.bus.subscribe_queue()
     try:
-        await ws.send_json({"type": "connected", "data": system_status()})
+        status_payload = await run_db(system_status)
+        await ws.send_json({"type": "connected", "data": status_payload})
         while True:
             try:
                 envelope = await asyncio.wait_for(q.get(), timeout=20.0)

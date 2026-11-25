@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,13 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.asr.router import ASRRouter
 from src.config import get_settings
-from src.ingestion.supervisor import _kill_process_safe, build_ffmpeg_cmd
-from src.ingestion.vad_chunker import (
-    BYTES_PER_SAMPLE,
-    SAMPLE_RATE,
-    compute_speech_metrics,
-    pcm_to_wav_bytes,
-)
+from src.ingestion.supervisor import probe_channel_stream, resolve_ffmpeg_binary
 from src.storage.catalog import MISLABELED_ENG_EXCLUSIONS, seed_catalog_if_empty
 from src.storage.models import Channel, get_engine, get_session
 
@@ -43,71 +35,16 @@ async def probe_single_channel(
     timeout_sec: float = 14.0,
     asr: ASRRouter | None = None,
 ) -> dict:
-    t0 = time.monotonic()
-    target_bytes = int(probe_sec * SAMPLE_RATE * BYTES_PER_SAMPLE)
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-
-    for url in urls[:2]:
-        proc = None
-        try:
-            cmd = build_ffmpeg_cmd(url, rw_timeout_sec=timeout_sec)
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-            assert proc.stdout is not None
-            pcm = await asyncio.wait_for(
-                asyncio.to_thread(proc.stdout.read, target_bytes),
-                timeout=timeout_sec,
-            )
-            elapsed = round(time.monotonic() - t0, 2)
-            if len(pcm) < SAMPLE_RATE * BYTES_PER_SAMPLE * 2:
-                continue
-
-            speech_ratio, _ = compute_speech_metrics(pcm)
-            verified_lang = None
-            preview = ""
-
-            if asr is not None and speech_ratio >= 0.12:
-                wav = pcm_to_wav_bytes(pcm)
-                tx = await asr.transcribe_chunk(
-                    wav_bytes=wav,
-                    pcm_s16le=pcm,
-                    channel_id=ch_id,
-                    channel_name=ch_name,
-                    language_hints=langs,
-                )
-                if tx:
-                    res, text_en = tx
-                    verified_lang = res.language
-                    preview = text_en[:100]
-
-            return {
-                "id": ch_id,
-                "name": ch_name,
-                "country": country,
-                "ok": True,
-                "elapsed_sec": elapsed,
-                "speech_ratio": round(speech_ratio, 3),
-                "verified_lang": verified_lang,
-                "preview": preview,
-            }
-        except Exception:
-            continue
-        finally:
-            _kill_process_safe(proc)
-
-    return {
-        "id": ch_id,
-        "name": ch_name,
-        "country": country,
-        "ok": False,
-        "elapsed_sec": round(time.monotonic() - t0, 2),
-        "speech_ratio": 0.0,
-    }
+    return await probe_channel_stream(
+        ch_id=ch_id,
+        ch_name=ch_name,
+        country=country,
+        urls=urls,
+        langs=langs,
+        probe_sec=probe_sec,
+        timeout_sec=timeout_sec,
+        asr=asr,
+    )
 
 
 async def run_validation(
@@ -139,7 +76,10 @@ async def run_validation(
     finally:
         session.close()
 
-    print(f"Probing {len(candidate_specs)} '{lang}' channels (concurrency={concurrency}, verify_asr={verify_asr})...")
+    print(
+        f"Probing {len(candidate_specs)} '{lang}' channels "
+        f"(concurrency={concurrency}, verify_asr={verify_asr}, ffmpeg={resolve_ffmpeg_binary()})..."
+    )
     sem = asyncio.Semaphore(concurrency)
     asr = ASRRouter(get_settings()) if verify_asr else None
 

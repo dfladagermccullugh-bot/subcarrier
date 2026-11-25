@@ -53,6 +53,26 @@ def _normalize_lang(code: Optional[str]) -> str:
     return mapping.get(c, c[:2] if len(c) >= 2 else "en")
 
 
+# Languages natively supported by Deepgram Nova-3; non-supported scripts (Arabic, Persian, Chinese, Hebrew, etc.)
+# must bypass Nova-3 to prevent cross-language phonetic hallucinations (e.g. Arabic -> fake Norwegian/Swedish).
+DEEPGRAM_NOVA3_SUPPORTED_LANGS: frozenset[str] = frozenset(
+    {
+        "en", "es", "fr", "de", "it", "pt", "nl", "ja", "ko", "ru", "tr",
+        "uk", "pl", "sv", "no", "da", "fi", "hi", "id", "vi", "cs", "ro",
+        "hu", "el", "bg", "ca", "ms", "sk", "et", "lt", "lv",
+    }
+)
+
+
+def deepgram_supports_hints(language_hints: Optional[list[str]]) -> bool:
+    if not language_hints:
+        return True
+    normed = [_normalize_lang(h) for h in language_hints if h and h.strip()]
+    if not normed:
+        return True
+    return all(lang in DEEPGRAM_NOVA3_SUPPORTED_LANGS for lang in normed)
+
+
 async def transcribe_soniox_async(
     wav_bytes: bytes,
     settings: Settings,
@@ -300,8 +320,9 @@ async def transcribe_deepgram(
             "punctuate": "true",
             "filler_words": "false",
         }
-        if language_hints and len(language_hints) == 1 and _normalize_lang(language_hints[0]) == "en":
-            params["language"] = "en"
+        norm_hints = [_normalize_lang(h) for h in (language_hints or []) if h and h.strip()]
+        if len(norm_hints) == 1 and norm_hints[0] in DEEPGRAM_NOVA3_SUPPORTED_LANGS:
+            params["language"] = norm_hints[0]
         else:
             params["detect_language"] = "true"
 
@@ -328,6 +349,14 @@ async def transcribe_deepgram(
             return None
         conf = float(alts[0].get("confidence") or 0.9)
         lang = _normalize_lang(ch0.get("detected_language") or params.get("language") or "en")
+
+        # Guard against low-confidence detect_language hallucinations on foreign speech/music beds
+        if params.get("detect_language") == "true":
+            if lang != "en" and conf < 0.62:
+                return None
+            if norm_hints and lang not in set(norm_hints) and conf < 0.78:
+                return None
+
         return ASRResult(
             text=text,
             language=lang,

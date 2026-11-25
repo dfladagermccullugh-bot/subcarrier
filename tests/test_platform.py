@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import subprocess
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -21,14 +24,28 @@ from src.asr.providers import ASRResult
 from src.asr.router import ASRRouter
 from src.config import Settings
 from src.core.bus import EventBus
+from src.ingestion.supervisor import (
+    StreamSupervisor,
+    _kill_process_safe,
+    build_ffmpeg_cmd,
+    resolve_ffmpeg_binary,
+)
 from src.ingestion.vad_chunker import (
     BYTES_PER_SAMPLE,
     SAMPLE_RATE,
+    SpeechChunk,
     StreamVADChunker,
     dedupe_boundary_overlap,
+    init_clip_ring_buffer,
     is_hallucinated_or_junk,
+    save_proof_clip,
 )
-from src.storage.catalog import add_custom_channel, seed_catalog_if_empty
+from src.storage.catalog import (
+    add_custom_channel,
+    apply_stream_pack,
+    list_stream_packs,
+    seed_catalog_if_empty,
+)
 from src.storage.models import (
     Channel,
     Mission,
@@ -453,3 +470,1259 @@ def test_fastapi_routes_and_websocket(monkeypatch):
             hello = ws.receive_json()
             assert hello["type"] == "connected"
             assert "catalog_channels_count" in hello["data"]
+
+
+def test_chocolatey_ffmpeg_resolution_and_tree_kill(tmp_path: Path, monkeypatch):
+    # 1. Resolve Chocolatey shim -> real ffmpeg.exe binary (both `ffmpeg` and `ffmpeg-full` layouts)
+    fake_choco = tmp_path / "chocolatey"
+    shim_bin = fake_choco / "bin" / "ffmpeg.exe"
+    real_std = fake_choco / "lib" / "ffmpeg" / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+    shim_bin.parent.mkdir(parents=True)
+    real_std.parent.mkdir(parents=True)
+    shim_bin.write_bytes(b"shim")
+    real_std.write_bytes(b"real-ffmpeg")
+
+    monkeypatch.setenv("ChocolateyInstall", str(fake_choco))
+    monkeypatch.setattr("src.ingestion.supervisor.shutil.which", lambda _name: str(shim_bin))
+    assert resolve_ffmpeg_binary() == str(real_std)
+
+    # Also verify `ffmpeg-full` package layout when `ffmpeg` folder is absent
+    real_std.unlink()
+    real_full = fake_choco / "lib" / "ffmpeg-full" / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+    real_full.parent.mkdir(parents=True)
+    real_full.write_bytes(b"real-ffmpeg-full")
+    assert resolve_ffmpeg_binary() == str(real_full)
+
+    # Non-Chocolatey ffmpeg binary must pass through untouched
+    custom_ffmpeg = tmp_path / "custom_bin" / "ffmpeg.exe"
+    monkeypatch.setattr("src.ingestion.supervisor.shutil.which", lambda _name: str(custom_ffmpeg))
+    assert resolve_ffmpeg_binary() == str(custom_ffmpeg)
+
+    # 2. On win32, _kill_process_safe must taskkill /F /T /PID with CREATE_NO_WINDOW BEFORE closing stdout
+    events: list[str] = []
+    fake_proc = MagicMock()
+    fake_proc.pid = 42424
+    fake_proc.poll.side_effect = [None, 0]
+    fake_proc.stdout.close.side_effect = lambda: events.append("stdout_close")
+
+    def _fake_run(cmd, **kwargs):
+        events.append(f"taskkill:{' '.join(cmd)}")
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            assert kwargs.get("creationflags") == subprocess.CREATE_NO_WINDOW
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("src.ingestion.supervisor.sys.platform", "win32")
+    monkeypatch.setattr("src.ingestion.supervisor.subprocess.run", _fake_run)
+
+    _kill_process_safe(fake_proc)
+    assert events == ["taskkill:taskkill /F /T /PID 42424", "stdout_close"]
+
+
+def test_clip_ring_buffer_o1_eviction_and_vad_throttling(tmp_path: Path, monkeypatch):
+    clips_dir = tmp_path / "clips_ring"
+    clips_dir.mkdir(parents=True)
+
+    # Seed 7 existing wav files with staggered mtimes; startup init should prune to newest 5
+    base_ts = 1_700_000_000.0
+    for idx in range(7):
+        f = clips_dir / f"seed_{idx:02d}.wav"
+        f.write_bytes(b"RIFFseed")
+        os_ts = base_ts + idx * 10.0
+        import os
+
+        os.utime(f, (os_ts, os_ts))
+
+    kept = init_clip_ring_buffer(clips_dir, max_stored_clips=5)
+    assert kept == 5
+    assert not (clips_dir / "seed_00.wav").exists()
+    assert not (clips_dir / "seed_01.wav").exists()
+    assert (clips_dir / "seed_02.wav").exists()
+
+    # Forbid Path.glob during steady-state save_proof_clip calls to prove O(1) deque eviction
+    def _forbidden_glob(self, pattern):
+        raise AssertionError(f"Unexpected directory glob({pattern}) on hot path")
+
+    monkeypatch.setattr(Path, "glob", _forbidden_glob)
+
+    t0 = datetime(2026, 11, 19, 12, 0, 0, tzinfo=timezone.utc)
+    saved_names = []
+    for i in range(4):
+        name = save_proof_clip(
+            wav_bytes=b"RIFFnew",
+            clips_dir=clips_dir,
+            channel_id=f"ch{i}",
+            ts=t0 + timedelta(seconds=i + 1),
+            max_stored_clips=5,
+        )
+        saved_names.append(name)
+
+    # Oldest 4 of the 5 remaining seeds (seed_02..seed_05) must be evicted; seed_06 + 4 new remain
+    assert not (clips_dir / "seed_02.wav").exists()
+    assert not (clips_dir / "seed_05.wav").exists()
+    assert (clips_dir / "seed_06.wav").exists()
+    for name in saved_names:
+        assert (clips_dir / name).exists()
+
+    # Verify VAD throttling between target_sec=13.0 and max_sec=16.0 on 1.0s PCM reads
+    vad_calls = 0
+
+    def _mock_vad(_pcm: bytes, threshold: float = 0.35, sample_rate: int = SAMPLE_RATE):
+        nonlocal vad_calls
+        vad_calls += 1
+        return 0.85, 0.05  # Continuous mid-sentence speech (trailing_silence < 0.28)
+
+    monkeypatch.setattr("src.ingestion.vad_chunker.compute_speech_metrics", _mock_vad)
+
+    chunker = StreamVADChunker(
+        channel_id="talk-ch",
+        min_sec=8.0,
+        target_sec=13.0,
+        max_sec=16.0,
+        overlap_sec=1.5,
+        recheck_interval_sec=1.5,
+    )
+    one_sec_pcm = b"\x01\x00" * SAMPLE_RATE
+
+    for sec in range(1, 13):
+        assert chunker.feed_pcm(one_sec_pcm, now=t0 + timedelta(seconds=sec)) == []
+    assert vad_calls == 0
+
+    # 13.0s -> evaluates VAD (#1), sees mid-sentence speech, schedules next check at 14.5s
+    assert chunker.feed_pcm(one_sec_pcm, now=t0 + timedelta(seconds=13)) == []
+    assert vad_calls == 1
+
+    # 14.0s -> throttled (< 14.5s), must NOT invoke ONNX Silero VAD
+    assert chunker.feed_pcm(one_sec_pcm, now=t0 + timedelta(seconds=14)) == []
+    assert vad_calls == 1
+
+    # 15.0s -> evaluates VAD (#2), still mid-sentence, schedules final cut at 16.0s
+    assert chunker.feed_pcm(one_sec_pcm, now=t0 + timedelta(seconds=15)) == []
+    assert vad_calls == 2
+
+    # 16.0s -> hits max_sec, emits 16s chunk cleanly
+    out = chunker.feed_pcm(one_sec_pcm, now=t0 + timedelta(seconds=16))
+    assert len(out) == 1
+    assert out[0].duration_sec == pytest.approx(16.0)
+    assert vad_calls == 3
+
+
+def test_off_event_loop_sqlite_and_chunk_pipeline(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "test_async_db.db"
+    clips_dir = tmp_path / "clips_async"
+    settings = Settings(
+        db_path=db_file,
+        clips_dir=clips_dir,
+        openrouter_api_key="",
+        soniox_api_key="test-key",
+        asr_provider_order=["soniox"],
+        max_stored_clips=20,
+    )
+    monkeypatch.setattr("src.ingestion.supervisor.get_engine", lambda: get_engine(db_file))
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+
+    session = get_session(get_engine(db_file))
+    try:
+        session.add(
+            Channel(
+                id="us-live1",
+                name="Live News One",
+                country="US",
+                languages_json='["eng"]',
+                stream_urls_json='["https://example.com/live.m3u8"]',
+                is_active=True,
+            )
+        )
+        session.commit()
+    finally:
+        session.close()
+
+    async def _run():
+        main_tid = threading.get_ident()
+        observed_tids: dict[str, set[int]] = {
+            "insert_pulse": set(),
+            "mark_health": set(),
+            "gate1": set(),
+        }
+
+        call_idx = 0
+
+        async def _fake_transcribe(**_kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            txt = f"Update {call_idx}: Emergency semiconductor tariff debate continues on the Senate floor tonight."
+            return (
+                ASRResult(
+                    text=txt,
+                    language="en",
+                    language_probability=0.99,
+                    provider="soniox:stt-async-v6",
+                ),
+                txt,
+            )
+
+        bus = EventBus()
+        embedder = EmbeddingClient(settings)
+        asr = ASRRouter(settings)
+        asr.transcribe_chunk = _fake_transcribe  # type: ignore[method-assign]
+        supervisor = StreamSupervisor(settings=settings, bus=bus, asr_router=asr, embedder=embedder)
+        mission_engine = MissionEngine(settings=settings, bus=bus, embedder=embedder)
+
+        orig_insert = supervisor._insert_pulse
+        orig_health = supervisor._mark_channel_health
+        orig_gate1_sync = mission_engine._evaluate_pulse_gate1_sync
+
+        def _wrapped_insert(*args, **kwargs):
+            observed_tids["insert_pulse"].add(threading.get_ident())
+            return orig_insert(*args, **kwargs)
+
+        def _wrapped_health(*args, **kwargs):
+            observed_tids["mark_health"].add(threading.get_ident())
+            return orig_health(*args, **kwargs)
+
+        def _wrapped_gate1(*args, **kwargs):
+            observed_tids["gate1"].add(threading.get_ident())
+            return orig_gate1_sync(*args, **kwargs)
+
+        supervisor._insert_pulse = _wrapped_insert  # type: ignore[method-assign]
+        supervisor._mark_channel_health = _wrapped_health  # type: ignore[method-assign]
+        mission_engine._evaluate_pulse_gate1_sync = _wrapped_gate1  # type: ignore[method-assign]
+
+        await mission_engine.start()
+        try:
+            await mission_engine.compile_and_create_mission(
+                objective_prompt="Monitor semiconductor tariff debate in the Senate",
+                title="Semiconductor Tariffs",
+                retroactive_minutes=0,
+            )
+
+            now = datetime.now(timezone.utc)
+            chunks = [
+                SpeechChunk(
+                    channel_id="us-live1",
+                    wav_bytes=b"RIFFfakewav",
+                    pcm_s16le=b"\x00\x00" * 16000,
+                    t_start=now + timedelta(seconds=i),
+                    t_end=now + timedelta(seconds=i + 13),
+                    duration_sec=13.0,
+                    speech_ratio=0.75,
+                )
+                for i in range(6)
+            ]
+
+            # Measure event-loop responsiveness concurrently with burst chunk persistence + Gate 1 SQLite writes
+            max_loop_lag_ms = 0.0
+            stop_probe = False
+
+            async def _loop_lag_probe():
+                nonlocal max_loop_lag_ms
+                while not stop_probe:
+                    t_before = time.perf_counter()
+                    await asyncio.sleep(0.005)
+                    lag_ms = (time.perf_counter() - t_before - 0.005) * 1000.0
+                    if lag_ms > max_loop_lag_ms:
+                        max_loop_lag_ms = lag_ms
+
+            probe_task = asyncio.create_task(_loop_lag_probe())
+            try:
+                await asyncio.gather(
+                    *(
+                        supervisor._process_speech_chunk(
+                            speech_chunk=c,
+                            channel_name="Live News One",
+                            country="US",
+                            language_hints=["eng"],
+                            pinned_rt=False,
+                        )
+                        for c in chunks
+                    )
+                )
+            finally:
+                stop_probe = True
+                await probe_task
+
+            assert observed_tids["insert_pulse"] and main_tid not in observed_tids["insert_pulse"]
+            assert observed_tids["mark_health"] and main_tid not in observed_tids["mark_health"]
+            assert observed_tids["gate1"] and main_tid not in observed_tids["gate1"]
+            assert max_loop_lag_ms < 50.0
+        finally:
+            await mission_engine.stop()
+            await asr.close()
+            await embedder.close()
+
+    asyncio.run(_run())
+
+
+def test_ffmpeg_dvr_live_edge_flags():
+    dvr_url = "https://live.alarabiya.net/alarabiapublish/english/playlist_dvr.m3u8"
+    cmd_live = build_ffmpeg_cmd(dvr_url, rw_timeout_sec=15.0, realtime_pace=True)
+    assert "-re" in cmd_live
+    assert "-live_start_index" in cmd_live
+    idx = cmd_live.index("-live_start_index")
+    assert cmd_live[idx + 1] == "-2"
+
+    # Fast channel probes disable -re wall-clock pacing while retaining -live_start_index -2 on HLS
+    cmd_probe = build_ffmpeg_cmd(dvr_url, rw_timeout_sec=10.0, realtime_pace=False)
+    assert "-re" not in cmd_probe
+    assert "-live_start_index" in cmd_probe
+
+    # Non-HLS stream formats must omit HLS-only -live_start_index option
+    cmd_ts = build_ffmpeg_cmd("https://example.com/live/audio.mp3", realtime_pace=True)
+    assert "-re" in cmd_ts
+    assert "-live_start_index" not in cmd_ts
+
+
+def test_durable_hit_clip_vault_and_mission_dossier_export(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "test_vault.db"
+    clips_dir = tmp_path / "clips_vault"
+    settings = Settings(
+        db_path=db_file,
+        clips_dir=clips_dir,
+        openrouter_api_key="",
+        max_stored_clips=2,
+    )
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+
+    async def _run():
+        init_clip_ring_buffer(clips_dir, max_stored_clips=2)
+        bus = EventBus()
+        embedder = EmbeddingClient(settings)
+        engine_worker = MissionEngine(settings=settings, bus=bus, embedder=embedder)
+        await engine_worker.start()
+        try:
+            mission = await engine_worker.compile_and_create_mission(
+                objective_prompt="Track central bank emergency rate hike announcements",
+                title="Central Bank Rate Watch",
+                retroactive_minutes=0,
+            )
+            m_id = mission["id"]
+
+            now = datetime(2026, 11, 19, 15, 0, 0, tzinfo=timezone.utc)
+            ephemeral_rel = save_proof_clip(
+                wav_bytes=b"RIFFverifiedproof",
+                clips_dir=clips_dir,
+                channel_id="us-bloomberg",
+                ts=now,
+                max_stored_clips=2,
+            )
+
+            session = get_session(get_engine(db_file))
+            try:
+                p = TranscriptPulse(
+                    channel_id="us-bloomberg",
+                    channel_name="Bloomberg TV",
+                    country="US",
+                    t_start=now,
+                    t_end=now + timedelta(seconds=13),
+                    duration_sec=13.0,
+                    lang_src="en",
+                    lang_conf=0.99,
+                    asr_provider="deepgram:nova-3",
+                    text_src="Central bank officials announced an emergency rate hike of fifty basis points.",
+                    text_en="Central bank officials announced an emergency rate hike of fifty basis points.",
+                    audio_clip_relpath=ephemeral_rel,
+                    embedding_blob=await embedder.embed_one(
+                        "Central bank officials announced an emergency rate hike of fifty basis points."
+                    ),
+                )
+                session.add(p)
+                session.commit()
+                pid = p.id
+            finally:
+                session.close()
+
+            assert await engine_worker.evaluate_pulse_gate1(pid) == 1
+            await asyncio.sleep(2.4)
+
+            # Rotate firehose ring buffer with 4 newer clips so the original top-level clip is evicted
+            for k in range(1, 5):
+                save_proof_clip(
+                    wav_bytes=b"RIFFnoise",
+                    clips_dir=clips_dir,
+                    channel_id="us-noise",
+                    ts=now + timedelta(seconds=20 + k),
+                    max_stored_clips=2,
+                )
+            assert not (clips_dir / ephemeral_rel).exists()
+
+            # Promoted SignalHit clip inside clips/hits/ must survive ring-buffer rotation
+            session2 = get_session(get_engine(db_file))
+            try:
+                hit = session2.query(SignalHit).filter(SignalHit.mission_id == m_id).first()
+                assert hit is not None
+                assert hit.audio_clip_relpath is not None
+                assert hit.audio_clip_relpath.startswith("hits/")
+                promoted_file = clips_dir / hit.audio_clip_relpath
+                assert promoted_file.is_file()
+            finally:
+                session2.close()
+
+            # Verify on-demand brief synthesis & Markdown dossier export
+            refreshed = await engine_worker.synthesize_brief_now(m_id)
+            assert refreshed is not None and "Bloomberg TV" in refreshed["living_brief_md"]
+
+            exported = await engine_worker.export_dossier_markdown(m_id)
+            assert exported is not None
+            fname, md = exported
+            assert fname.endswith(".md")
+            assert "Central Bank Rate Watch" in md
+            assert "Bloomberg TV" in md
+            assert "emergency rate hike" in md
+
+            # Deleting the mission must also clean up unreferenced durable hit clips
+            assert await engine_worker.delete_mission(m_id) is True
+            assert not promoted_file.exists()
+        finally:
+            await engine_worker.stop()
+            await embedder.close()
+
+    asyncio.run(_run())
+
+
+def test_stream_packs_and_dossier_routes(monkeypatch):
+    from src.api.main import app, runtime
+
+    monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
+    monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
+
+    packs = list_stream_packs()
+    assert {p["id"] for p in packs} == {
+        "global_english",
+        "multilingual_osint",
+        "us_national_civic",
+        "global_markets",
+    }
+
+    with TestClient(app) as client:
+        r_packs = client.get("/api/channels/packs")
+        assert r_packs.status_code == 200
+        assert len(r_packs.json()["items"]) == 4
+
+        # Create mission, synthesize brief, export markdown, then delete cleanly
+        r_m = client.post(
+            "/api/missions",
+            json={
+                "objective_prompt": "Monitor global shipping lane disruptions in the Red Sea",
+                "title": "Red Sea Shipping Watch",
+                "countries": ["US", "GB"],
+                "languages": ["en", "ar"],
+            },
+        )
+        assert r_m.status_code == 200
+        m_id = r_m.json()["id"]
+
+        r_syn = client.post(f"/api/missions/{m_id}/synthesize", json={"rescan_minutes": 0})
+        assert r_syn.status_code == 200
+        assert r_syn.json()["id"] == m_id
+
+        r_exp = client.get(f"/api/missions/{m_id}/export")
+        assert r_exp.status_code == 200
+        assert "Red Sea Shipping Watch" in r_exp.json()["markdown"]
+
+        r_del = client.delete(f"/api/missions/{m_id}")
+        assert r_del.status_code == 200
+
+
+def test_fts5_proximity_morphology_and_cross_seam_lexical(tmp_path: Path):
+    db_file = tmp_path / "test_near.db"
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        now = datetime.now(timezone.utc)
+        p_match = TranscriptPulse(
+            channel_id="us-fstv",
+            channel_name="Free Speech TV",
+            country="US",
+            t_start=now,
+            t_end=now,
+            duration_sec=13.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="The Commerce Department announced sweeping new controls restricting advanced AI chip exports.",
+            text_en="The Commerce Department announced sweeping new controls restricting advanced AI chip exports.",
+        )
+        p_false_pos = TranscriptPulse(
+            channel_id="us-miami",
+            channel_name="CBS News Miami",
+            country="US",
+            t_start=now,
+            t_end=now,
+            duration_sec=13.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="When covering earthquakes around the world, it is so rare to see a building collapse like that.",
+            text_en="When covering earthquakes around the world, it is so rare to see a building collapse like that.",
+        )
+        p_seam_2 = TranscriptPulse(
+            channel_id="us-fstv",
+            channel_name="Free Speech TV",
+            country="US",
+            t_start=now + timedelta(seconds=13),
+            t_end=now + timedelta(seconds=26),
+            duration_sec=13.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="export licensing hurdles for Beijing fabs.",
+            text_en="export licensing hurdles for Beijing fabs.",
+        )
+        session.add_all([p_match, p_false_pos, p_seam_2])
+        session.commit()
+
+        # 5-word synthetic anchor matches natural non-contiguous pluralized broadcast sentence
+        assert fts5_pulse_matches_terms(
+            session,
+            p_match.id,
+            ["Commerce Department chip export rules"],
+        ) is True
+
+        # Must NOT match "earthquakes ... rare" on "China rare earth export restrictions"
+        assert fts5_pulse_matches_terms(
+            session,
+            p_false_pos.id,
+            ["China rare earth export restrictions"],
+        ) is False
+
+        # Cross-seam phrase split across two consecutive 13s chunks ("ASML lithography" + "export licensing")
+        assert fts5_pulse_matches_terms(
+            session,
+            p_seam_2.id,
+            ["ASML lithography export licensing"],
+            prev_text_en="Analysts warn Dutch officials are tightening ASML lithography",
+            focus_text_en=p_seam_2.text_en,
+        ) is True
+    finally:
+        session.close()
+
+
+def test_cross_seam_quote_healing_and_multi_window_context(tmp_path: Path, monkeypatch):
+    # 1. Heal mid-sentence start + mid-sentence end across prev_text + focus + next_text
+    prev_seg = (
+        "China accounts for a major share of chip demand. Now that is a specific gap in "
+        "the US versus China technology relationship, and that is magnified"
+    )
+    focus_seg = "by the revelation that the commerce department recommended export controls on firms, while NVIDIA"
+    next_seg = "faces strict new licensing scrutiny from lawmakers next week. Meanwhile in sports,"
+
+    healed = verify_anchor_quote(
+        "by the revelation that the commerce department recommended export controls on firms, while NVIDIA",
+        focus_seg,
+        prev_text=prev_seg,
+        next_text=next_seg,
+    )
+    assert healed.startswith("Now that is a specific gap")
+    assert healed.endswith("lawmakers next week.")
+    assert "Meanwhile in sports" not in healed
+
+    # 2. Verify MissionEngine Gate 2 batch prep populates 3-chunk wider prior_context + following_context
+    db_file = tmp_path / "test_halo.db"
+    settings = Settings(db_path=db_file, clips_dir=tmp_path / "clips", openrouter_api_key="")
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        t0 = datetime.now(timezone.utc)
+        pulses = []
+        texts = [
+            "Segment intro: Trade tensions with Beijing escalated this morning.",
+            "White House trade advisers briefed Senate leaders on Section 301 tariffs.",
+            "European ministers responded cautiously to the tariff announcement, saying the move",
+            "could trigger immediate semiconductor supply chain retaliation across Asia.",
+        ]
+        for idx, txt in enumerate(texts):
+            p = TranscriptPulse(
+                channel_id="us-newsy",
+                channel_name="Scripps News",
+                country="US",
+                t_start=t0 + timedelta(seconds=idx * 13),
+                t_end=t0 + timedelta(seconds=(idx + 1) * 13),
+                duration_sec=13.0,
+                lang_src="en",
+                lang_conf=0.99,
+                asr_provider="deepgram:nova-3",
+                text_src=txt,
+                text_en=txt,
+                created_at=t0 + timedelta(seconds=idx * 13),
+            )
+            pulses.append(p)
+        session.add_all(pulses)
+        m = Mission(
+            id="msn-test-halo",
+            title="Tariff Watch",
+            objective_prompt="Track tariff retaliation",
+            status="active",
+        )
+        session.add(m)
+        session.commit()
+        focus_id = pulses[2].id
+    finally:
+        session.close()
+
+    worker = MissionEngine(settings=settings, bus=EventBus(), embedder=EmbeddingClient(settings))
+    payload, lookup = worker._prepare_gate2_batch_sync([(focus_id, "msn-test-halo")])
+    assert len(payload) == 1
+    assert "Trade tensions with Beijing" in payload[0]["prior_context"]
+    assert "Section 301 tariffs" in payload[0]["prior_context"]
+    assert "European ministers responded" in payload[0]["current_transcript"]
+    assert "semiconductor supply chain retaliation" in payload[0]["following_context"]
+    assert lookup[0][2].endswith("Section 301 tariffs.")
+    assert lookup[0][3].startswith("could trigger immediate")
+
+
+def test_catalog_language_repair_taxonomy_baskets_and_opt_in_infill(tmp_path: Path):
+    from src.storage.catalog import (
+        apply_basket,
+        parse_and_normalize_languages,
+        pick_scoped_infill_standby,
+        repair_and_enrich_catalog,
+        upsert_custom_basket,
+    )
+
+    # 1. String & corrupted character-array language normalization
+    assert parse_and_normalize_languages("ara, eng") == ["ara", "eng"]
+    assert parse_and_normalize_languages(["a", "r", "a", ",", " ", "e", "n", "g"]) == ["ara", "eng"]
+    assert parse_and_normalize_languages(["es", "fr"]) == ["spa", "fra"]
+
+    # 2. Taxonomy classification, Custom Baskets, and Strictly Opt-In Scoped Infill
+    db_file = tmp_path / "test_baskets.db"
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        session.add_all(
+            [
+                Channel(
+                    id="us-cbc",
+                    name="CBC News Network",
+                    country="CA",
+                    languages_json='["e", "n", "g"]',  # Corrupted single-char array!
+                    category="general",
+                    stream_urls_json='["https://example.com/cbc.m3u8"]',
+                    health_score=0.9,
+                ),
+                Channel(
+                    id="us-cnbc",
+                    name="CNBC US Business",
+                    country="US",
+                    languages_json='["eng"]',
+                    category="general",
+                    stream_urls_json='["https://example.com/cnbc.m3u8"]',
+                    health_score=0.88,
+                ),
+                Channel(
+                    id="qa-aja",
+                    name="Al Jazeera Arabic",
+                    country="QA",
+                    languages_json='["a", "r", "a"]',
+                    category="general",
+                    stream_urls_json='["https://example.com/aja.m3u8"]',
+                    health_score=0.92,
+                ),
+                Channel(
+                    id="us-qvc",
+                    name="QVC Home Shopping Live",
+                    country="US",
+                    languages_json='["eng"]',
+                    category="general",
+                    stream_urls_json='["https://example.com/qvc.m3u8"]',
+                    health_score=0.99,  # High health score, but shopping channel!
+                ),
+                Channel(
+                    id="us-scripps",
+                    name="Scripps News",
+                    country="US",
+                    languages_json='["eng"]',
+                    category="news",
+                    stream_urls_json='["https://example.com/scripps.m3u8"]',
+                    health_score=0.85,
+                ),
+            ]
+        )
+        session.commit()
+
+        rep = repair_and_enrich_catalog(session, taxonomy_path=tmp_path / "nonexistent.json")
+        assert rep["repaired_languages"] >= 2
+
+        cbc = session.get(Channel, "us-cbc")
+        qvc = session.get(Channel, "us-qvc")
+        cnbc = session.get(Channel, "us-cnbc")
+        assert cbc is not None and cbc.languages == ["eng"] and cbc.category == "news"
+        assert cnbc is not None and cnbc.category == "business"
+        assert qvc is not None and qvc.category == "shop" and qvc.source_tier == "non_news"
+
+        # Create a custom US+CA English news/business basket capped at 2 channels
+        bsk = upsert_custom_basket(
+            session,
+            name="North America News & Biz",
+            countries=["US", "CA"],
+            languages=["en"],
+            categories=["news", "business"],
+            max_channels=2,
+        )
+        applied = apply_basket(session, bsk.id)
+        armed_ids = {c["id"] for c in applied["channels"]}
+        assert len(armed_ids) == 2
+        assert "us-qvc" not in armed_ids  # Shopping channel strictly excluded!
+        assert "qa-aja" not in armed_ids  # Non-US/CA excluded!
+
+        # Simulate one armed channel benching
+        benched_id = next(iter(armed_ids))
+        b_row = session.get(Channel, benched_id)
+        assert b_row is not None
+        b_row.is_active = False
+        b_row.consecutive_failures = 6
+        session.commit()
+
+        # Default global_auto_infill=False -> MUST NOT touch standby pool!
+        assert pick_scoped_infill_standby(session, benched_id, global_auto_infill=False, max_active_streams=2) is None
+
+        # Opt-in global_auto_infill=True -> promotes remaining US/CA news/biz channel, NEVER QVC shopping!
+        infill = pick_scoped_infill_standby(session, benched_id, global_auto_infill=True, max_active_streams=2)
+        assert infill is not None
+        assert infill["promoted_channel"]["id"] in {"us-cbc", "us-cnbc", "us-scripps"}
+        assert infill["promoted_channel"]["id"] != "us-qvc"
+
+        # Pure manual basket must never auto-pad unpicked channels
+        manual_bsk = upsert_custom_basket(
+            session,
+            name="Pure Manual Pick",
+            countries=[],
+            languages=[],
+            categories=[],
+            manual_channel_ids=["qa-aja"],
+            max_channels=10,
+        )
+        applied_manual = apply_basket(session, manual_bsk.id)
+        assert [c["id"] for c in applied_manual["channels"]] == ["qa-aja"]
+    finally:
+        session.close()
+
+
+def test_tiered_retention_rollup_before_prune_and_hit_protection(tmp_path: Path):
+    from src.storage.models import HourlyChannelRollup
+    from src.storage.retention import run_retention_cycle_sync
+
+    db_file = tmp_path / "test_retention.db"
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        now = datetime.now(timezone.utc)
+        old_ts = now - timedelta(hours=30)
+
+        p_old_ephemeral = TranscriptPulse(
+            channel_id="us-news1",
+            channel_name="News One",
+            country="US",
+            t_start=old_ts,
+            t_end=old_ts + timedelta(seconds=12),
+            duration_sec=12.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="Old routine weather segment from thirty hours ago.",
+            text_en="Old routine weather segment from thirty hours ago.",
+            created_at=old_ts,
+        )
+        p_old_hit_protected = TranscriptPulse(
+            channel_id="us-news1",
+            channel_name="News One",
+            country="US",
+            t_start=old_ts,
+            t_end=old_ts + timedelta(seconds=13),
+            duration_sec=13.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="Old verified tariff quote that must be kept forever.",
+            text_en="Old verified tariff quote that must be kept forever.",
+            created_at=old_ts,
+        )
+        p_recent = TranscriptPulse(
+            channel_id="us-news1",
+            channel_name="News One",
+            country="US",
+            t_start=now - timedelta(hours=1),
+            t_end=now - timedelta(hours=1) + timedelta(seconds=13),
+            duration_sec=13.0,
+            lang_src="en",
+            lang_conf=0.99,
+            asr_provider="deepgram:nova-3",
+            text_src="Recent hot-tier firehose transcript chunk.",
+            text_en="Recent hot-tier firehose transcript chunk.",
+            created_at=now - timedelta(hours=1),
+        )
+        session.add_all([p_old_ephemeral, p_old_hit_protected, p_recent])
+        session.flush()
+
+        session.add(
+            SignalHit(
+                mission_id="msn-keep",
+                pulse_id=p_old_hit_protected.id,
+                channel_id="us-news1",
+                channel_name="News One",
+                country="US",
+                lang_src="en",
+                verified_quote="Old verified tariff quote that must be kept forever.",
+                created_at=old_ts,
+            )
+        )
+        session.add(
+            PrefilterAudit(
+                pulse_id=p_old_ephemeral.id,
+                mission_id="msn-keep",
+                bm25_matched=False,
+                cosine_max=0.12,
+                passed=False,
+                created_at=now - timedelta(hours=16),
+            )
+        )
+        session.commit()
+        ephemeral_id = p_old_ephemeral.id
+        protected_id = p_old_hit_protected.id
+        recent_id = p_recent.id
+    finally:
+        session.close()
+
+    res = run_retention_cycle_sync(
+        db_path=db_file,
+        audit_retention_hours=12,
+        pulse_retention_hours=24,
+    )
+    assert res["pruned_audits"] == 1
+    assert res["pruned_pulses"] == 1
+
+    session2 = get_session(engine)
+    try:
+        assert session2.get(TranscriptPulse, ephemeral_id) is None
+        assert session2.get(TranscriptPulse, protected_id) is not None
+        assert session2.get(TranscriptPulse, recent_id) is not None
+
+        # Hourly baseline rollup preserved the 30h-old airtime denominator BEFORE pruning!
+        total_rolled_pulses = sum(
+            r.pulse_count for r in session2.query(HourlyChannelRollup).all()
+        )
+        assert total_rolled_pulses == 3
+
+        # Verify post-pruning baseline share uses rollup denominator (not just surviving hit-linked pulses)
+        from src.agents.baseline import compute_mission_baseline_movement
+
+        m_keep = Mission(id="msn-keep", title="Keep Test", objective_prompt="Test", status="active")
+        session2.add(m_keep)
+        session2.commit()
+        mv_after = compute_mission_baseline_movement(session2, m_keep, now=old_ts + timedelta(minutes=5))
+        assert mv_after["pulses_1h"] == 2
+        assert mv_after["share_1h_pct"] == pytest.approx(50.0)
+    finally:
+        session2.close()
+
+
+def test_baseline_movement_regime_states_alerts_and_webhook(tmp_path: Path):
+    from src.agents.baseline import (
+        compute_mission_baseline_movement,
+        detect_regime_alerts_sync,
+        dispatch_outbound_alert_webhook,
+    )
+    from src.storage.models import HourlyChannelRollup, HourlyMissionRollup
+
+    db_file = tmp_path / "test_baseline.db"
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        now = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
+        mission = Mission(
+            id="msn-surge",
+            title="Grid Blackout Watch",
+            objective_prompt="Track grid blackouts",
+            status="active",
+        )
+        session.add(mission)
+
+        # Seed 6 prior hours of quiet baseline (100 pulses/hr, 0-1 hits/hr = ~0.3% share)
+        for h_ago in range(6, 0, -1):
+            bh = (now - timedelta(hours=h_ago)).replace(minute=0)
+            session.add(
+                HourlyChannelRollup(
+                    bucket_hour=bh,
+                    channel_id="us-cnbc",
+                    country="US",
+                    lang_src="en",
+                    category="business",
+                    pulse_count=100,
+                    speech_duration_sec=1300.0,
+                )
+            )
+            if h_ago == 4:
+                session.add(
+                    HourlyMissionRollup(
+                        bucket_hour=bh,
+                        mission_id="msn-surge",
+                        hit_count=1,
+                        unique_channels_json='["CNBC"]',
+                        sentiment_counts_json='{"neutral": 1}',
+                        stance_counts_json='{"neutral_reporting": 1}',
+                    )
+                )
+                session.add(
+                    SignalHit(
+                        mission_id="msn-surge",
+                        pulse_id=h_ago,
+                        channel_id="us-cnbc",
+                        channel_name="CNBC",
+                        country="US",
+                        lang_src="en",
+                        sentiment="neutral",
+                        stance="neutral_reporting",
+                        verified_quote="Routine grid maintenance scheduled.",
+                        created_at=bh + timedelta(minutes=10),
+                    )
+                )
+
+        # Current hour: 50 live pulses across 4 networks, with 4 critical/alarmed hits (8% airtime share -> BREAKOUT!)
+        for idx in range(50):
+            session.add(
+                TranscriptPulse(
+                    channel_id=f"ch-{idx % 4}",
+                    channel_name=f"Net {idx % 4}",
+                    country="US",
+                    t_start=now - timedelta(minutes=20),
+                    t_end=now - timedelta(minutes=19),
+                    duration_sec=13.0,
+                    lang_src="en",
+                    lang_conf=0.99,
+                    asr_provider="deepgram:nova-3",
+                    text_src="Grid update.",
+                    text_en="Grid update.",
+                    created_at=now - timedelta(minutes=15),
+                )
+            )
+
+        for net_i in range(4):
+            session.add(
+                SignalHit(
+                    mission_id="msn-surge",
+                    pulse_id=100 + net_i,
+                    channel_id=f"ch-{net_i}",
+                    channel_name=f"Network-{net_i}",
+                    country="US",
+                    lang_src="en",
+                    sentiment="alarmed",
+                    stance="critical",
+                    severity="high",
+                    verified_quote="Emergency rolling blackouts ordered across three states.",
+                    created_at=now - timedelta(minutes=5),
+                )
+            )
+        session.commit()
+
+        mv = compute_mission_baseline_movement(session, mission, now=now)
+        assert mv["regime_state"] == "breakout"
+        assert mv["unique_channels_1h"] == 4
+        assert mv["share_1h_pct"] == pytest.approx(8.0)
+        assert mv["fold_change"] > 4.0
+        assert mv["z_score"] > 2.0
+        assert mv["critical_shift_pct"] > 30.0
+
+        # First evaluation fires regime_breakout + framing_shift alerts; immediate repeat is cooldown-deduped!
+        _, alerts_1 = detect_regime_alerts_sync(session, mission, cooldown_minutes=30, now=now)
+        alert_types = {a["alert_type"] for a in alerts_1}
+        assert "regime_breakout" in alert_types
+        assert "framing_shift" in alert_types
+
+        _, alerts_2 = detect_regime_alerts_sync(session, mission, cooldown_minutes=30, now=now + timedelta(minutes=2))
+        assert alerts_2 == []
+    finally:
+        session.close()
+
+    # Verify Discord webhook payload formatting
+    async def _check_webhook():
+        fake_client = MagicMock()
+        fake_resp = MagicMock()
+        fake_resp.raise_for_status = MagicMock()
+        fake_client.post = AsyncMock(return_value=fake_resp)
+        cfg = Settings(alert_webhook_url="https://discord.com/api/webhooks/123/abc")
+        ok = await dispatch_outbound_alert_webhook(alerts_1[0], settings=cfg, client=fake_client)
+        assert ok is True
+        sent_json = fake_client.post.call_args.kwargs["json"]
+        assert "content" in sent_json and "BREAKOUT" in sent_json["content"]
+
+    asyncio.run(_check_webhook())
+
+
+def test_chief_cross_lingual_scope_guard_and_new_api_endpoints(tmp_path: Path, monkeypatch):
+    from src.agents.chief import ChiefAgent
+    from src.api.main import app, runtime
+
+    # 1. Verify ChiefAgent strips reflexive ["en"] when user didn't ask for English-only
+    db_file = tmp_path / "test_chief_scope.db"
+    settings = Settings(db_path=db_file, clips_dir=tmp_path / "clips", openrouter_api_key="")
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+
+    async def _run_scope_check():
+        bus = EventBus()
+        emb = EmbeddingClient(settings)
+        sup = StreamSupervisor(settings=settings, bus=bus, embedder=emb)
+        m_eng = MissionEngine(settings=settings, bus=bus, embedder=emb)
+        chief = ChiefAgent(mission_engine=m_eng, supervisor=sup, embedder=emb, settings=settings, bus=bus)
+        try:
+            # Reflexive ["en"] on general prompt -> stripped so foreign translated channels aren't skipped!
+            r1 = await chief._execute_tool(
+                "spawn_mission",
+                {
+                    "objective_prompt": "Track global semiconductor export controls and retaliation",
+                    "languages": ["en"],
+                },
+            )
+            assert "languages" not in r1["mission"]["channel_scope"]
+
+            # Explicit Arabic+Spanish request -> preserved!
+            r2 = await chief._execute_tool(
+                "spawn_mission",
+                {
+                    "objective_prompt": "Monitor regional reactions on Arabic and Spanish TV",
+                    "languages": ["ara", "spa"],
+                },
+            )
+            assert r2["mission"]["channel_scope"]["languages"] == ["ara", "spa"]
+        finally:
+            await chief.close()
+            await emb.close()
+
+    asyncio.run(_run_scope_check())
+
+    # 2. Verify new FastAPI Basket, Facets, Baseline, Alerts, and Compaction routes
+    monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
+    monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
+
+    with TestClient(app) as client:
+        r_facets = client.get("/api/channels/facets")
+        assert r_facets.status_code == 200
+        f_data = r_facets.json()
+        assert f_data["total_non_geoblocked"] > 100
+        assert any(c["id"] == "news" for c in f_data["categories"])
+
+        r_prev = client.post(
+            "/api/channels/baskets/preview",
+            json={"countries": ["US", "CA"], "languages": ["eng"], "categories": ["news"], "limit": 10},
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["count"] > 0
+
+        r_bsk = client.post(
+            "/api/channels/baskets",
+            json={
+                "name": "Test US-CA Basket",
+                "countries": ["US", "CA"],
+                "languages": ["eng"],
+                "categories": ["news", "business"],
+                "max_channels": 12,
+                "activate_now": False,
+            },
+        )
+        assert r_bsk.status_code == 200
+        b_id = r_bsk.json()["basket"]["id"]
+
+        r_list_bsk = client.get("/api/channels/baskets")
+        assert r_list_bsk.status_code == 200
+        assert any(b["id"] == b_id for b in r_list_bsk.json()["items"])
+
+        r_del_bsk = client.delete(f"/api/channels/baskets/{b_id}")
+        assert r_del_bsk.status_code == 200
+
+        r_alerts = client.get("/api/alerts")
+        assert r_alerts.status_code == 200
+
+        iso_settings = Settings(db_path=tmp_path / "route_compact.db", clips_dir=tmp_path / "rc_clips")
+        monkeypatch.setattr(runtime.retention_worker, "settings", iso_settings)
+        r_compact = client.post("/api/storage/compact")
+        assert r_compact.status_code == 200
+        assert "db_size_mb" in r_compact.json()
+
+
+def test_live_burnin_guardrails_asr_cooldown_arabic_routing_and_triage_floor(tmp_path: Path, monkeypatch):
+    # 1. Proven provider (ok >= 5) must NOT trip 45s global cooldown on 1-2 isolated errors; trips on 3rd consecutive error
+    settings = Settings(
+        deepgram_api_key="dg-key",
+        openrouter_api_key="or-key",
+        asr_provider_order=["deepgram", "openrouter"],
+    )
+
+    async def _run_asr_checks():
+        router = ASRRouter(settings)
+        try:
+            for _ in range(6):
+                router._record_stat("deepgram", True)
+            assert router.status_summary()["providers"]["deepgram"]["healthy"] is True
+
+            # Single transient error -> still healthy!
+            router._record_stat("deepgram", False)
+            assert router.status_summary()["providers"]["deepgram"]["healthy"] is True
+            router._record_stat("deepgram", False)
+            assert router.status_summary()["providers"]["deepgram"]["healthy"] is True
+
+            # 3rd consecutive error -> trips cooldown!
+            router._record_stat("deepgram", False)
+            assert router.status_summary()["providers"]["deepgram"]["healthy"] is False
+
+            # Recovery resets consecutive_err
+            router._record_stat("deepgram", True)
+            assert router.status_summary()["providers"]["deepgram"]["healthy"] is True
+
+            # 2. Arabic/Persian channels (e.g. AL24 News ['ara', 'fra'], Payvand ['fas']) must bypass Deepgram Nova-3
+            dg_mock = AsyncMock()
+            or_mock = AsyncMock(
+                return_value=ASRResult(
+                    text="أكدت وزارة الصحة المصرية",
+                    language="ar",
+                    language_probability=0.95,
+                    provider="openrouter:meta/muse-ember",
+                )
+            )
+            with (
+                patch("src.asr.router.transcribe_deepgram", new=dg_mock),
+                patch("src.asr.router.transcribe_openrouter_audio", new=or_mock),
+                patch("src.asr.router.translate_to_english", new=AsyncMock(return_value="Egyptian Health Ministry confirmed")),
+            ):
+                out = await router.transcribe_chunk(
+                    wav_bytes=b"RIFF....",
+                    pcm_s16le=b"\x00\x00" * 8000,
+                    channel_id="dz-al24",
+                    channel_name="AL24 News",
+                    language_hints=["ara", "fra"],
+                )
+                assert out is not None
+                assert dg_mock.await_count == 0  # Deepgram bypassed cleanly!
+                assert or_mock.await_count == 1
+                assert out[0].language == "ar"
+                assert out[1] == "Egyptian Health Ministry confirmed"
+        finally:
+            await router.close()
+
+    asyncio.run(_run_asr_checks())
+
+    # 3. Verify 0.68 Gate 2 floor & anti-bleed story clustering on distinct stories sharing generic mission words
+    db_file = tmp_path / "test_cluster_bleed.db"
+    m_settings = Settings(db_path=db_file, clips_dir=tmp_path / "cb_clips", openrouter_api_key="or-test", enable_jev_gate=False)
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+
+    async def _run_cluster_checks():
+        bus = EventBus()
+        emb = EmbeddingClient(Settings(openrouter_api_key=""))  # deterministic local hash vectors
+        worker = MissionEngine(settings=m_settings, bus=bus, embedder=emb)
+
+        now = datetime.now(timezone.utc)
+        session = get_session(get_engine(db_file))
+        try:
+            m = Mission(
+                id="msn-chip",
+                title="Semiconductor Export Watch",
+                objective_prompt="Track US semiconductor export controls",
+                status="active",
+            )
+            p1 = TranscriptPulse(
+                channel_id="ve-telesur",
+                channel_name="Telesur English",
+                country="VE",
+                t_start=now,
+                t_end=now + timedelta(seconds=13),
+                duration_sec=13.0,
+                lang_src="en",
+                lang_conf=0.99,
+                asr_provider="deepgram:nova-3",
+                text_src="Biden forbid the export of high end NVIDIA chips to Malaysia, hurting their chip ambitions.",
+                text_en="Biden forbid the export of high end NVIDIA chips to Malaysia, hurting their chip ambitions.",
+                embedding_blob=await emb.embed_one(
+                    "Biden forbid the export of high end NVIDIA chips to Malaysia, hurting their chip ambitions."
+                ),
+            )
+            p2 = TranscriptPulse(
+                channel_id="us-wggs",
+                channel_name="WGGS",
+                country="US",
+                t_start=now + timedelta(seconds=5),
+                t_end=now + timedelta(seconds=18),
+                duration_sec=13.0,
+                lang_src="en",
+                lang_conf=0.99,
+                asr_provider="deepgram:nova-3",
+                text_src="Lawmakers question NVIDIA chip sales security after spy honeytrap rumor.",
+                text_en="Lawmakers question NVIDIA chip sales security after spy honeytrap rumor.",
+                embedding_blob=await emb.embed_one(
+                    "Lawmakers question NVIDIA chip sales security after spy honeytrap rumor."
+                ),
+            )
+            p3_weak = TranscriptPulse(
+                channel_id="us-weak",
+                channel_name="Weak TV",
+                country="US",
+                t_start=now + timedelta(seconds=8),
+                t_end=now + timedelta(seconds=21),
+                duration_sec=13.0,
+                lang_src="en",
+                lang_conf=0.99,
+                asr_provider="deepgram:nova-3",
+                text_src="AI and chips are part of modern life.",
+                text_en="AI and chips are part of modern life.",
+                embedding_blob=await emb.embed_one("AI and chips are part of modern life."),
+            )
+            session.add_all([m, p1, p2, p3_weak])
+            session.commit()
+            batch = [(p1.id, "msn-chip"), (p2.id, "msn-chip"), (p3_weak.id, "msn-chip")]
+        finally:
+            session.close()
+
+        fake_verdicts = [
+            {
+                "item_idx": 0,
+                "relevant": True,
+                "relevance_score": 0.85,
+                "severity": "medium",
+                "sentiment": "negative",
+                "stance": "critical",
+                "entities": ["NVIDIA", "Malaysia"],
+                "quote": "Biden forbid the export of high end NVIDIA chips to Malaysia, hurting their chip ambitions.",
+                "story_label": "Biden NVIDIA chip export ban hurt Malaysia",
+                "why": "Critiques Malaysia chip export restrictions.",
+            },
+            {
+                "item_idx": 1,
+                "relevant": True,
+                "relevance_score": 0.78,
+                "severity": "medium",
+                "sentiment": "negative",
+                "stance": "neutral_reporting",
+                "entities": ["NVIDIA"],
+                "quote": "Lawmakers question NVIDIA chip sales security after spy honeytrap rumor.",
+                "story_label": "Congress scrutinizes NVIDIA security after espionage report",
+                "why": "Congressional scrutiny of NVIDIA security.",
+            },
+            {
+                "item_idx": 2,
+                "relevant": True,
+                "relevance_score": 0.55,  # Below 0.68 floor -> MUST be rejected!
+                "severity": "low",
+                "sentiment": "neutral",
+                "stance": "neutral_reporting",
+                "entities": [],
+                "quote": "AI and chips are part of modern life.",
+                "story_label": "General AI mention",
+                "why": "Loosely touches chips with no export control details.",
+            },
+        ]
+
+        worker._call_triage_llm = AsyncMock(return_value=fake_verdicts)  # type: ignore[method-assign]
+        worker._synthesize_living_brief = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        await worker._run_gate2_triage_batch(batch)
+
+        s2 = get_session(get_engine(db_file))
+        try:
+            hits = s2.query(SignalHit).filter(SignalHit.mission_id == "msn-chip").all()
+            clusters = s2.query(SignalCluster).filter(SignalCluster.mission_id == "msn-chip").all()
+            assert len(hits) == 2  # Weak 0.55 hit cleanly rejected!
+            assert len(clusters) == 2  # Malaysia ban & espionage rumor kept in 2 distinct clusters!
+        finally:
+            s2.close()
+            await worker.stop()
+            await emb.close()
+
+    asyncio.run(_run_cluster_checks())

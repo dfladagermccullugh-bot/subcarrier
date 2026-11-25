@@ -13,6 +13,48 @@ from .models import TranscriptPulse
 
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF\u4E00-\u9FFF]{2,}")
 
+_FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
+        "about", "between", "amid", "after", "before", "of", "in", "on", "to", "at",
+        "by", "or", "as", "is", "are", "was", "were", "be", "been", "has", "have",
+        "had", "its", "our", "their", "his", "her", "will", "would", "all", "any",
+    }
+)
+
+_WEAK_ANCHOR_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "advanced", "domestic", "global", "foreign", "national", "local", "state",
+        "federal", "public", "private", "major", "recent", "current", "ongoing",
+        "potential", "proposed", "related", "linked", "based", "new",
+        "rules", "rule", "policy", "policies", "update", "updates", "watch",
+        "report", "reports", "news", "market", "markets", "sales", "response",
+        "impact", "issue", "issues", "case", "cases", "firm", "firms", "company",
+        "companies", "production", "manufacturing", "equipment", "restrictions",
+        "restriction", "probe", "enforcement", "licensing",
+    }
+)
+
+
+def _fts_near_token(tok: str) -> str:
+    """
+    Formats a safe FTS5 token or conservative root prefix (for >=6-char Latin words)
+    so singular/plural/gerund inflections ('export'/'exports'/'exporting', 'tariff'/'tariffs')
+    match inside FTS5 `NEAR(...)` clauses without short-word false positives.
+    """
+    low = tok.lower()
+    if re.fullmatch(r"[a-z]{6,}", low):
+        if low.endswith("ing") and len(low) >= 8:
+            low = low[:-3]
+        elif low.endswith("ies") and len(low) >= 7:
+            low = low[:-3] + "y"
+        elif low.endswith("es") and len(low) >= 7:
+            low = low[:-2]
+        elif low.endswith("s") and not low.endswith("ss") and len(low) >= 6:
+            low = low[:-1]
+        return f'"{low}"*'
+    return f'"{tok}"'
+
 
 def pack_vectors(arr: np.ndarray) -> bytes:
     a = np.asarray(arr, dtype=np.float32)
@@ -77,21 +119,71 @@ def cosine_similarity_max(vec_blob: Optional[bytes], exemplars_blob: Optional[by
 
 
 def build_fts5_or_query(terms: list[str]) -> str:
-    """Build a safe SQLite FTS5 OR query escaping special syntax characters."""
+    """
+    Compiles mission lexical anchors or search terms into a proximity-aware SQLite FTS5 query:
+    - 1 content token  -> morphological prefix/exact token
+    - 2 content tokens -> tight proximity `NEAR(t1 t2, 4)`
+    - 3+ content tokens -> sliding 3-token `NEAR(..., 15)` windows + strong-domain 2-token `NEAR(..., 10)` pairs
+      so natural spoken broadcast phrasing matches without requiring rigid 5-word contiguous order.
+    """
     cleaned_clauses: list[str] = []
     for raw in terms:
-        tokens = _FTS_TOKEN_RE.findall(raw)
-        if not tokens:
+        all_toks = _FTS_TOKEN_RE.findall(raw)
+        if not all_toks:
             continue
-        if len(tokens) == 1:
-            cleaned_clauses.append(f'"{tokens[0]}"')
+        toks = [t for t in all_toks if t.lower() not in _FTS_STOPWORDS]
+        if not toks:
+            toks = all_toks
+
+        if len(toks) == 1:
+            cleaned_clauses.append(_fts_near_token(toks[0]))
+        elif len(toks) == 2:
+            cleaned_clauses.append(f"NEAR({_fts_near_token(toks[0])} {_fts_near_token(toks[1])}, 4)")
         else:
-            phrase = " ".join(tokens)
-            cleaned_clauses.append(f'"{phrase}"')
+            for i in range(len(toks) - 2):
+                tri = toks[i : i + 3]
+                cleaned_clauses.append(f"NEAR({' '.join(_fts_near_token(x) for x in tri)}, 15)")
+            strong = [t for t in toks if t.lower() not in _WEAK_ANCHOR_MODIFIERS]
+            if len(strong) >= 2:
+                for i in range(len(strong) - 1):
+                    cleaned_clauses.append(
+                        f"NEAR({_fts_near_token(strong[i])} {_fts_near_token(strong[i + 1])}, 10)"
+                    )
     return " OR ".join(dict.fromkeys(cleaned_clauses))
 
 
-def fts5_pulse_matches_terms(session: Session, pulse_id: int, terms: list[str]) -> bool:
+def cross_seam_lexical_match(prev_text: str, focus_text: str, terms: list[str]) -> bool:
+    """
+    GDELT-style cross-boundary lexical check: catches multi-word phrases split across two
+    consecutive 13s chunks (requiring at least one strong token inside `focus_text`).
+    """
+    if not prev_text or not focus_text or not terms:
+        return False
+    focus_low = focus_text.lower()
+    seam_window = f"{prev_text[-240:]} {focus_text[:280]}".lower()
+    seam_tokens = set(_FTS_TOKEN_RE.findall(seam_window))
+    focus_tokens = set(_FTS_TOKEN_RE.findall(focus_low))
+
+    for raw in terms:
+        toks = [t.lower() for t in _FTS_TOKEN_RE.findall(raw) if t.lower() not in _FTS_STOPWORDS]
+        if len(toks) < 2:
+            continue
+        strong = [t for t in toks if t not in _WEAK_ANCHOR_MODIFIERS] or toks
+        if len(strong) < 2:
+            continue
+        if all(any(st.startswith(k[:5]) if len(k) >= 6 else st == k for st in seam_tokens) for k in strong[:3]):
+            if any(any(ft.startswith(k[:5]) if len(k) >= 6 else ft == k for ft in focus_tokens) for k in strong[:3]):
+                return True
+    return False
+
+
+def fts5_pulse_matches_terms(
+    session: Session,
+    pulse_id: int,
+    terms: list[str],
+    prev_text_en: str = "",
+    focus_text_en: str = "",
+) -> bool:
     fts_query = build_fts5_or_query(terms)
     if not fts_query:
         return False
@@ -101,7 +193,11 @@ def fts5_pulse_matches_terms(session: Session, pulse_id: int, terms: list[str]) 
         ),
         {"pid": pulse_id, "q": fts_query},
     ).fetchone()
-    return row is not None
+    if row is not None:
+        return True
+    if prev_text_en and focus_text_en:
+        return cross_seam_lexical_match(prev_text_en, focus_text_en, terms)
+    return False
 
 
 def hybrid_search_pulses(

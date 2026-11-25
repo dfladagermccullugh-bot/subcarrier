@@ -3,7 +3,10 @@ from __future__ import annotations
 import io
 import logging
 import re
+import shutil
+import threading
 import wave
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -124,6 +127,7 @@ class StreamVADChunker:
         overlap_sec: float = 1.5,
         vad_threshold: float = 0.35,
         min_speech_ratio: float = 0.14,
+        recheck_interval_sec: float = 1.5,
     ):
         self.channel_id = channel_id
         self.min_sec = min_sec
@@ -132,9 +136,12 @@ class StreamVADChunker:
         self.overlap_sec = overlap_sec
         self.vad_threshold = vad_threshold
         self.min_speech_ratio = min_speech_ratio
+        self.recheck_interval_sec = max(0.25, recheck_interval_sec)
 
         self._buffer = bytearray()
         self._buffer_start_time: Optional[datetime] = None
+        self._next_vad_check_sec: float = self.target_sec
+        self.vad_eval_count: int = 0
 
     @property
     def buffered_seconds(self) -> float:
@@ -152,21 +159,24 @@ class StreamVADChunker:
         self._buffer.extend(pcm_bytes)
         emitted: list[SpeechChunk] = []
 
-        while self.buffered_seconds >= self.target_sec:
+        while self.buffered_seconds >= max(self.target_sec, self._next_vad_check_sec):
             max_bytes = int(self.max_sec * SAMPLE_RATE * BYTES_PER_SAMPLE)
             # Align to 2-byte sample boundary
             max_bytes -= max_bytes % BYTES_PER_SAMPLE
             window_bytes = bytes(self._buffer[:max_bytes])
             window_sec = len(window_bytes) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
 
+            self.vad_eval_count += 1
             speech_ratio, trailing_silence = compute_speech_metrics(
                 window_bytes, threshold=self.vad_threshold
             )
 
-            # Wait briefly up to max_sec if speaker is mid-sentence
+            # Wait briefly up to max_sec if speaker is mid-sentence, throttling VAD re-checks
             if window_sec < self.max_sec and trailing_silence < 0.28 and speech_ratio >= self.min_speech_ratio:
+                self._next_vad_check_sec = min(self.max_sec, window_sec + self.recheck_interval_sec)
                 break
 
+            self._next_vad_check_sec = self.target_sec
             t_start = self._buffer_start_time or (ts_now - timedelta(seconds=window_sec))
             t_end = t_start + timedelta(seconds=window_sec)
 
@@ -191,9 +201,17 @@ class StreamVADChunker:
                 advance_bytes = len(window_bytes)
 
             del self._buffer[:advance_bytes]
-            self._buffer_start_time = t_start + timedelta(
-                seconds=advance_bytes / (SAMPLE_RATE * BYTES_PER_SAMPLE)
-            )
+            if not self._buffer:
+                self._buffer_start_time = None
+            else:
+                next_start = t_start + timedelta(
+                    seconds=advance_bytes / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+                )
+                ideal_start = ts_now - timedelta(seconds=self.buffered_seconds)
+                if self.buffered_seconds <= self.max_sec and abs((next_start - ideal_start).total_seconds()) > 5.0:
+                    self._buffer_start_time = ideal_start
+                else:
+                    self._buffer_start_time = next_start
 
         return emitted
 
@@ -261,6 +279,48 @@ def is_hallucinated_or_junk(text: str) -> bool:
     return False
 
 
+_CLIP_RING_LOCK = threading.Lock()
+_CLIP_RING_BUFFERS: dict[Path, deque[Path]] = {}
+
+
+def _scan_existing_wavs_sorted(clips_dir: Path) -> list[Path]:
+    entries: list[tuple[float, Path]] = []
+    for p in clips_dir.glob("*.wav"):
+        try:
+            entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    return [p for _, p in entries]
+
+
+def init_clip_ring_buffer(clips_dir: Path, max_stored_clips: int = 500) -> int:
+    """
+    One-time startup initialization of the O(1) in-memory proof-clip ring buffer.
+    Scans existing `.wav` files once, prunes any initial excess over `max_stored_clips`,
+    and caches the ordered `deque` for O(1) steady-state eviction.
+    """
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    key = clips_dir.resolve()
+    wavs = _scan_existing_wavs_sorted(clips_dir)
+
+    evict: list[Path] = []
+    if max_stored_clips > 0 and len(wavs) > max_stored_clips:
+        excess = len(wavs) - max_stored_clips
+        evict = wavs[:excess]
+        wavs = wavs[excess:]
+
+    for old in evict:
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    with _CLIP_RING_LOCK:
+        _CLIP_RING_BUFFERS[key] = deque(wavs)
+        return len(_CLIP_RING_BUFFERS[key])
+
+
 def save_proof_clip(
     wav_bytes: bytes,
     clips_dir: Path,
@@ -268,20 +328,58 @@ def save_proof_clip(
     ts: datetime,
     max_stored_clips: int = 500,
 ) -> str:
-    clips_dir.mkdir(parents=True, exist_ok=True)
+    key = clips_dir.resolve()
+    with _CLIP_RING_LOCK:
+        initialized = key in _CLIP_RING_BUFFERS
+    if not initialized:
+        init_clip_ring_buffer(clips_dir, max_stored_clips=max_stored_clips)
+
     safe_ch = re.sub(r"[^a-zA-Z0-9_-]+", "_", channel_id)[:40]
     stamp = ts.strftime("%Y%m%d_%H%M%S_%f")[:19]
     filename = f"{safe_ch}_{stamp}.wav"
     target = clips_dir / filename
     target.write_bytes(wav_bytes)
 
-    # Ring-buffer prune oldest clips asynchronously/cheaply when over budget
-    try:
-        wavs = sorted(clips_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
-        excess = len(wavs) - max_stored_clips
-        for old in wavs[: max(0, excess)]:
+    evict: list[Path] = []
+    with _CLIP_RING_LOCK:
+        ring = _CLIP_RING_BUFFERS.setdefault(key, deque())
+        if not ring or ring[-1] != target:
+            ring.append(target)
+        if max_stored_clips > 0:
+            while len(ring) > max_stored_clips:
+                evict.append(ring.popleft())
+
+    for old in evict:
+        try:
             old.unlink(missing_ok=True)
-    except Exception:
-        pass
+        except OSError:
+            pass
 
     return filename
+
+
+def promote_hit_clip(clips_dir: Path, audio_clip_relpath: Optional[str]) -> Optional[str]:
+    """
+    Promotes a verified SignalHit's proof clip into `clips_dir/hits/` so it is protected
+    from the 500-clip ephemeral firehose ring buffer.
+    """
+    if not audio_clip_relpath:
+        return None
+    rel = audio_clip_relpath.replace("\\", "/").lstrip("/")
+    if rel.startswith("hits/"):
+        return rel
+
+    src = clips_dir / rel
+    if not src.is_file():
+        return audio_clip_relpath
+
+    hits_dir = clips_dir / "hits"
+    hits_dir.mkdir(parents=True, exist_ok=True)
+    dst_name = Path(rel).name
+    dst = hits_dir / dst_name
+    try:
+        if not dst.exists():
+            shutil.copy2(src, dst)
+        return f"hits/{dst_name}"
+    except OSError:
+        return audio_clip_relpath

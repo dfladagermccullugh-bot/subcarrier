@@ -11,6 +11,7 @@ CLIPS_DIR = DATA_DIR / "clips"
 DB_PATH = DATA_DIR / "tv_garden.db"
 NEWS_CATALOG_PATH = DATA_DIR / "news_category.json"
 ALL_STREAMS_CATALOG_PATH = ROOT_DIR / "famelack_all_tv_streams.json"
+TAXONOMY_PATH = DATA_DIR / "iptv_org_taxonomy.json"
 
 load_dotenv(ROOT_DIR / ".env", override=False)
 
@@ -118,7 +119,35 @@ class Settings(BaseModel):
     stream_stall_timeout_sec: float = Field(
         default_factory=lambda: float(os.getenv("STREAM_STALL_TIMEOUT_SEC", "15.0"))
     )
+    silent_stream_timeout_sec: float = Field(
+        default_factory=lambda: float(os.getenv("SILENT_STREAM_TIMEOUT_SEC", "240.0"))
+    )
     max_stored_clips: int = Field(default_factory=lambda: int(os.getenv("MAX_STORED_CLIPS", "500")))
+    auto_infill_benched: bool = Field(
+        default_factory=lambda: _env_bool("AUTO_INFILL_BENCHED", False)
+    )
+    active_basket_id: str = Field(
+        default_factory=lambda: os.getenv("ACTIVE_BASKET_ID", "").strip()
+    )
+
+    # 24/7 Tiered Storage Retention & Compaction
+    retention_interval_min: int = Field(
+        default_factory=lambda: int(os.getenv("RETENTION_INTERVAL_MIN", "15"))
+    )
+    audit_retention_hours: int = Field(
+        default_factory=lambda: int(os.getenv("AUDIT_RETENTION_HOURS", "12"))
+    )
+    pulse_retention_hours: int = Field(
+        default_factory=lambda: int(os.getenv("PULSE_RETENTION_HOURS", "24"))
+    )
+
+    # Baseline Regime-Shift Alerts & Outbound Webhook
+    alert_webhook_url: str = Field(
+        default_factory=lambda: os.getenv("ALERT_WEBHOOK_URL", "").strip()
+    )
+    alert_cooldown_min: int = Field(
+        default_factory=lambda: int(os.getenv("ALERT_COOLDOWN_MIN", "30"))
+    )
 
     # Server
     api_host: str = Field(default_factory=lambda: os.getenv("API_HOST", "0.0.0.0"))

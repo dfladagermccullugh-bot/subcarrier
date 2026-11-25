@@ -92,6 +92,7 @@ async def jev_decide_candidate(
     current_transcript: str,
     settings: Settings,
     client: httpx.AsyncClient,
+    following_context: str = "",
 ) -> Optional[dict[str, Any]]:
     """
     Gate 1.5 Decision Model (`typesafe/jev-1.13` via OpenRouter `/api/alpha/decisions`):
@@ -115,19 +116,21 @@ async def jev_decide_candidate(
                     "mission_title": mission_title,
                     "mission_objective": mission_objective,
                     "channel": channel_label,
-                    "prior_context": prior_context,
-                    "current_transcript": current_transcript,
+                    "wider_preceding_context": prior_context,
+                    "focus_clip": current_transcript,
+                    "following_completion": following_context,
                 },
                 "questions": {
                     "relevant": {
                         "type": "noul",
                         "instructions": (
-                            "Does `current_transcript` (in context of `prior_context`) genuinely discuss "
-                            "the topic, policy, entity, or theme described in `mission_objective`?"
+                            "Situate `focus_clip` within `wider_preceding_context` (~60s prior segment) and "
+                            "`following_completion` (sentence continuation). Does `focus_clip` genuinely discuss "
+                            "the topic, policy, entity, or theme in `mission_objective`?"
                         ),
                         "criteria": {
-                            "true": "Substantive mention, reporting, reaction, or commentary matching the mission intent.",
-                            "false": "Unrelated broadcast chatter, coincidental word overlap, commercials, sports, or weather.",
+                            "true": "Substantive mention, reporting, reaction, or commentary in `focus_clip` matching the mission intent in context.",
+                            "false": "Unrelated broadcast chatter, coincidental homonym/word overlap, commercials, sports, or topic only mentioned long ago in prior context.",
                         },
                     },
                     "severity": {
