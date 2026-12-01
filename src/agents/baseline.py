@@ -513,8 +513,14 @@ async def dispatch_outbound_alert_webhook(
 ) -> bool:
     """
     Posts a regime-shift alert to `settings.alert_webhook_url` if configured.
-    Auto-detects Discord (`discord.com/api/webhooks`), Slack (`hooks.slack.com`), or generic JSON endpoints.
+    Auto-detects Discord (`discord.com/api/webhooks`), Slack (`hooks.slack.com`),
+    or dispatches a standards-compliant CloudEvents v1.0 (`application/cloudevents+json`)
+    envelope with optional HMAC-SHA256 signing (`X-TVGarden-Signature-256`).
     """
+    import hashlib
+    import hmac
+    import uuid
+
     cfg = settings or get_settings()
     url = (cfg.alert_webhook_url or "").strip()
     if not url:
@@ -524,25 +530,43 @@ async def dispatch_outbound_alert_webhook(
     detail = alert_dict.get("detail", "")
     regime = str(alert_dict.get("regime_state", "steady")).upper()
     sev = str(alert_dict.get("severity", "high")).upper()
+    headers: dict[str, str] = {}
 
     if "discord.com/api/webhooks" in url.lower():
         payload: dict[str, Any] = {
             "content": f"**[{sev} • {regime}] {headline}**\n{detail}",
         }
+        headers["Content-Type"] = "application/json"
     elif "hooks.slack.com" in url.lower():
         payload = {
             "text": f"*[{sev} • {regime}] {headline}*\n{detail}",
         }
+        headers["Content-Type"] = "application/json"
     else:
+        mission_id = alert_dict.get("mission_id") or "global"
         payload = {
-            "event": "tv_garden.signal_alert",
-            "alert": alert_dict,
+            "specversion": "1.0",
+            "id": f"evt-{alert_dict.get('id') or uuid.uuid4().hex[:12]}",
+            "source": f"urn:tvgarden:watch:{mission_id}",
+            "type": f"io.tvgarden.signal.{str(alert_dict.get('alert_type') or 'regime_shift')}",
+            "time": alert_dict.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "datacontenttype": "application/json",
+            "subject": str(mission_id),
+            "data": alert_dict,
         }
+        headers["Content-Type"] = "application/cloudevents+json"
 
+    secret = getattr(cfg, "alert_webhook_secret", "") or ""
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=10.0)
     try:
-        resp = await http.post(url, json=payload)
+        if secret.strip():
+            raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            digest = hmac.new(secret.strip().encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+            headers["X-TVGarden-Signature-256"] = f"sha256={digest}"
+            resp = await http.post(url, content=raw_bytes, headers=headers)
+        else:
+            resp = await http.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return True
     except Exception as exc:

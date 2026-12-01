@@ -1,0 +1,7 @@
+from __future__ import annotations
+
+from src.api.routes import mcp_server
+
+
+if __name__ == "__main__":
+    mcp_server.run(transport="stdio")

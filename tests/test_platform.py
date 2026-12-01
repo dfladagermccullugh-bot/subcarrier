@@ -427,10 +427,13 @@ def test_asr_router_failover():
     asyncio.run(_run())
 
 
-def test_fastapi_routes_and_websocket(monkeypatch):
+def test_fastapi_routes_and_websocket(tmp_path: Path, monkeypatch):
     from src.api.main import app, runtime
+    from src.config import get_settings
 
-    # Keep unit tests offline so pytest never consumes paid API credits
+    # Isolate test DB and keep unit tests offline so pytest never consumes paid API credits
+    monkeypatch.setattr(get_settings(), "db_path", tmp_path / "test_routes.db")
+    monkeypatch.setattr(runtime.settings, "db_path", tmp_path / "test_routes.db")
     monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
     monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
 
@@ -1726,3 +1729,502 @@ def test_live_burnin_guardrails_asr_cooldown_arabic_routing_and_triage_floor(tmp
             await emb.close()
 
     asyncio.run(_run_cluster_checks())
+
+
+def test_discovery_coverage_and_suggestions(tmp_path: Path):
+    from src.agents.baseline import compute_mission_baseline_movement
+    from src.agents.discovery import (
+        compute_global_discovery,
+        compute_mission_coverage,
+        compute_mission_suggestions,
+    )
+
+    db_file = tmp_path / "test_discovery.db"
+    engine = get_engine(db_file)
+    session = get_session(engine)
+    try:
+        now = datetime.now(timezone.utc)
+        ch_us = Channel(
+            id="us-cbs",
+            name="CBS News 24/7",
+            country="US",
+            languages_json='["eng"]',
+            category="news",
+            categories_json='["news"]',
+            is_active=True,
+        )
+        ch_sa = Channel(
+            id="sa-ara",
+            name="Al Arabiya English",
+            country="SA",
+            languages_json='["eng"]',
+            category="news",
+            categories_json='["news"]',
+            is_active=True,
+        )
+        session.add_all([ch_us, ch_sa])
+
+        # Add recent pulses referencing an unwatched proper-noun topic ("Arctic Shipping Treaty")
+        for idx, ch in enumerate([ch_us, ch_sa, ch_us]):
+            session.add(
+                TranscriptPulse(
+                    channel_id=ch.id,
+                    channel_name=ch.name,
+                    country=ch.country,
+                    t_start=now - timedelta(minutes=10 - idx),
+                    t_end=now - timedelta(minutes=9 - idx),
+                    duration_sec=14.0,
+                    lang_src="en",
+                    lang_conf=0.99,
+                    asr_provider="deepgram:nova-3",
+                    text_src="Officials debated the Arctic Shipping Treaty during ministerial talks.",
+                    text_en="Officials debated the Arctic Shipping Treaty during ministerial talks.",
+                    created_at=now - timedelta(minutes=10 - idx),
+                )
+            )
+
+        mission = Mission(
+            id="msn-trade",
+            title="Semiconductor tariff watch",
+            objective_prompt="Monitor tariff retaliation and semiconductor rules.",
+            status="active",
+            channel_scope_json="{}",
+            bm25_keywords_json='["tariff", "semiconductor"]',
+            exemplar_phrases_json='["New semiconductor tariff announced."]',
+            hit_count=3,
+            cluster_count=1,
+            created_at=now - timedelta(hours=2),
+            updated_at=now,
+        )
+        cluster = SignalCluster(
+            id="cls-1",
+            mission_id="msn-trade",
+            cluster_title="EU weighs counter-tariffs on silicon wafers",
+            cluster_summary="Two networks covered EU wafer retaliation.",
+            first_seen_channel_id="sa-ara",
+            first_seen_channel_name="Al Arabiya English",
+            first_seen_at=now - timedelta(minutes=25),
+            last_seen_at=now - timedelta(minutes=5),
+            hit_count=3,
+            unique_channels_json='["Al Arabiya English", "CBS News 24/7"]',
+            velocity_score=28.0,
+            dominant_sentiment="negative",
+        )
+        h1 = SignalHit(
+            mission_id="msn-trade",
+            cluster_id="cls-1",
+            pulse_id=1,
+            channel_id="sa-ara",
+            channel_name="Al Arabiya English",
+            country="SA",
+            lang_src="en",
+            sentiment="negative",
+            stance="critical",
+            entities_json='["European Commission", "ASML"]',
+            verified_quote="Brussels warned of wafer counter-tariffs.",
+            created_at=now - timedelta(minutes=20),
+        )
+        h2 = SignalHit(
+            mission_id="msn-trade",
+            cluster_id="cls-1",
+            pulse_id=2,
+            channel_id="us-cbs",
+            channel_name="CBS News 24/7",
+            country="US",
+            lang_src="en",
+            sentiment="negative",
+            stance="critical",
+            entities_json='["European Commission", "ASML"]',
+            verified_quote="European ministers weighed silicon retaliation.",
+            created_at=now - timedelta(minutes=10),
+        )
+        h3 = SignalHit(
+            mission_id="msn-trade",
+            cluster_id="cls-1",
+            pulse_id=3,
+            channel_id="us-cbs",
+            channel_name="CBS News 24/7",
+            country="US",
+            lang_src="en",
+            sentiment="negative",
+            stance="critical",
+            entities_json='["ASML"]',
+            verified_quote="Chipmakers braced for export levies.",
+            created_at=now - timedelta(minutes=5),
+        )
+        session.add_all([mission, cluster, h1, h2, h3])
+        session.commit()
+
+        cov_paused = compute_mission_coverage(session, mission, ingestion_running=False)
+        assert cov_paused["matching_active_channels"] == 2
+        assert cov_paused["gap_action"]["type"] == "start_ingestion"
+
+        base = compute_mission_baseline_movement(session, mission)
+        suggestions = compute_mission_suggestions(
+            session, mission, base, [cluster], [h1, h2, h3], cov_paused
+        )
+        kinds = {s["kind"] for s in suggestions}
+        assert "framing" in kinds  # Multi-outlet framing comparison surfaced
+        assert "spinoff" in kinds  # Emerging cluster spin-off surfaced
+        assert "counterpoint" in kinds  # 100% critical skew counter-narrative check surfaced
+
+        global_disc = compute_global_discovery(session, ingestion_running=True)
+        spotted_topics = [item["topic"] for item in global_disc["spotted_on_air"]]
+        assert any("Arctic Shipping" in t for t in spotted_topics)
+    finally:
+        session.close()
+
+
+def test_editable_mission_harness_and_mcp_server(tmp_path: Path, monkeypatch):
+    from fastmcp import Client
+    from src.api.main import app, runtime
+    from src.api.routes import mcp_server
+    from src.config import get_settings
+
+    isolated_db = tmp_path / "test_mcp_harness.db"
+    monkeypatch.setattr(get_settings(), "db_path", isolated_db)
+    monkeypatch.setattr(runtime.settings, "db_path", isolated_db)
+    monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
+    monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
+
+    with TestClient(app) as client:
+        # 1. Verify /api/discovery and /api/mcp/info endpoints
+        r_disc = client.get("/api/discovery")
+        assert r_disc.status_code == 200
+        assert "curated_ideas" in r_disc.json()
+
+        r_mcp_info = client.get("/api/mcp/info")
+        assert r_mcp_info.status_code == 200
+        mcp_info = r_mcp_info.json()
+        assert mcp_info["endpoint_path"] == "/mcp"
+        assert len(mcp_info["tools"]) == 12
+
+        # 2. Create mission, edit BM25 anchors & semantic exemplars via PATCH, and recompile
+        r_create = client.post(
+            "/api/missions",
+            json={
+                "objective_prompt": "Track grid blackouts and transformer shortages across utilities.",
+                "title": "Grid Reliability Watch",
+            },
+        )
+        assert r_create.status_code == 200
+        created = r_create.json()
+        m_id = created["id"]
+        assert "coverage" in created
+        assert "suggestions" in created
+
+        r_patch = client.patch(
+            f"/api/missions/{m_id}",
+            json={
+                "title": "Power Grid & Transformer Watch",
+                "bm25_keywords": ["ERCOT", "PJM", "transformer shortage", "rolling blackout"],
+                "exemplar_phrases": [
+                    "Grid operators issued a conservation alert amid peak summer demand.",
+                    "Utilities warned that high-voltage transformer lead times exceed two years.",
+                ],
+                "channel_scope": {"countries": ["US"]},
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()
+        assert patched["title"] == "Power Grid & Transformer Watch"
+        assert patched["bm25_keywords"] == ["ERCOT", "PJM", "transformer shortage", "rolling blackout"]
+        assert len(patched["exemplar_phrases"]) == 2
+        assert patched["channel_scope"] == {"countries": ["US"]}
+
+        r_recomp = client.post(
+            f"/api/missions/{m_id}/recompile",
+            json={
+                "objective_prompt": "Monitor FERC transmission permitting and substation capacity warnings.",
+                "rescan_minutes": 0,
+            },
+        )
+        assert r_recomp.status_code == 200
+        recompiled = r_recomp.json()
+        assert "FERC" in recompiled["bm25_keywords"]
+
+        # 3. Verify mounted Streamable HTTP /mcp/ endpoint responds to MCP JSON-RPC initialize
+        r_mcp_http = client.post(
+            "/mcp/",
+            headers={"Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-mcp", "version": "1.0.0"},
+                },
+            },
+        )
+        assert r_mcp_http.status_code == 200
+        assert "TV Garden Broadcast Intelligence" in r_mcp_http.text
+
+    # 4. Verify full FastMCP tool, resource, and prompt invocation
+    async def _verify_mcp_client() -> None:
+        async with Client(mcp_server) as mcp_client:
+            tools = await mcp_client.list_tools()
+            tool_names = {t.name for t in tools}
+            assert {
+                "get_broadcast_pulse",
+                "list_watches",
+                "get_watch_dossier",
+                "create_watch",
+                "control_watch",
+                "search_live_tv",
+                "manage_channel_baskets",
+                "ask_chief_analyst",
+            }.issubset(tool_names)
+
+            resources = await mcp_client.list_resources()
+            assert any("tvgarden://status" in str(r.uri) for r in resources)
+
+            prompts = await mcp_client.list_prompts()
+            assert {p.name for p in prompts} >= {
+                "executive_airwaves_brief",
+                "framing_divergence_audit",
+            }
+
+            watches_res = await mcp_client.call_tool("list_watches", {"status": "all"})
+            assert watches_res.data["count"] >= 1
+            watch_id = watches_res.data["watches"][0]["id"]
+
+            dossier_res = await mcp_client.call_tool("get_watch_dossier", {"mission_id": watch_id})
+            assert dossier_res.data["id"] == watch_id
+            assert "coverage" in dossier_res.data
+
+            brief_resource = await mcp_client.read_resource(f"tvgarden://watches/{watch_id}/brief")
+            assert len(brief_resource) >= 1
+
+            chart_ui = await mcp_client.read_resource("ui://tvgarden/trends-chart")
+            assert len(chart_ui) >= 1
+
+    asyncio.run(_verify_mcp_client())
+
+
+def test_trends_explore_parquet_exports_per_watch_toggles_and_modern_protocols(
+    tmp_path: Path, monkeypatch
+):
+    import io
+    import pyarrow.parquet as pq
+    from src.agents.baseline import dispatch_outbound_alert_webhook
+    from src.api.main import app, runtime
+    from src.config import get_settings
+
+    isolated_db = tmp_path / "test_trends_protocols.db"
+    monkeypatch.setattr(get_settings(), "db_path", isolated_db)
+    monkeypatch.setattr(runtime.settings, "db_path", isolated_db)
+    monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
+    monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
+
+    with TestClient(app) as client:
+        # 1. Create two Watches and verify independent per-Watch ON/OFF toggling + Bucket binding
+        r_w1 = client.post(
+            "/api/missions",
+            json={
+                "objective_prompt": "Monitor tariff retaliation and duties.",
+                "title": "Tariff Watch",
+                "basket_id": "global_english",
+            },
+        )
+        r_w2 = client.post(
+            "/api/missions",
+            json={
+                "objective_prompt": "Monitor semiconductor export controls.",
+                "title": "Chip Export Watch",
+                "basket_id": "global_markets",
+            },
+        )
+        assert r_w1.status_code == 200 and r_w2.status_code == 200
+        w1 = r_w1.json()
+        w2 = r_w2.json()
+        assert w1["channel_scope"]["basket_id"] == "global_english"
+        assert w2["channel_scope"]["basket_id"] == "global_markets"
+        assert "surface" in w1 and "headline_takeaway" in w1["surface"]
+
+        # Toggle Watch 2 OFF while Watch 1 stays ON!
+        r_tog = client.post(
+            f"/api/missions/{w2['id']}/toggle",
+            json={"enabled": False, "auto_manage_streams": False},
+        )
+        assert r_tog.status_code == 200
+        assert r_tog.json()["watch"]["status"] == "paused"
+        assert r_tog.json()["streams"]["active_watch_count"] == 1
+
+        # Confirm Watch 1 is still active while Watch 2 is paused
+        assert client.get(f"/api/missions/{w1['id']}").json()["status"] == "active"
+        assert client.get(f"/api/missions/{w2['id']}").json()["status"] == "paused"
+
+        # Seed broadcast pulses + verified SignalHits with propagation lag across 2 networks
+        s = get_session(get_engine(isolated_db))
+        try:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            for i in range(10):
+                s.add(
+                    TranscriptPulse(
+                        channel_id="us-cbs" if i % 2 == 0 else "sa-ara",
+                        channel_name="CBS News 24/7" if i % 2 == 0 else "Al Arabiya English",
+                        country="US" if i % 2 == 0 else "SA",
+                        t_start=now - timedelta(minutes=25 - i),
+                        t_end=now - timedelta(minutes=24 - i),
+                        duration_sec=14.0,
+                        lang_src="en",
+                        lang_conf=0.99,
+                        asr_provider="deepgram:nova-3",
+                        text_src="Inflation and tariff levies rose across ports today.",
+                        text_en="Inflation and tariff levies rose across ports today.",
+                        created_at=now - timedelta(minutes=25 - i),
+                    )
+                )
+            s.add(
+                SignalCluster(
+                    id="cls-port",
+                    mission_id=w1["id"],
+                    cluster_title="Port tariff levies rise",
+                    cluster_summary="Two outlets reported port tariff hikes.",
+                    first_seen_channel_id="sa-ara",
+                    first_seen_channel_name="Al Arabiya English",
+                    first_seen_at=now - timedelta(minutes=24),
+                    last_seen_at=now - timedelta(minutes=4),
+                    hit_count=2,
+                    unique_channels_json='["Al Arabiya English", "CBS News 24/7"]',
+                    velocity_score=40.0,
+                )
+            )
+            h_first = SignalHit(
+                mission_id=w1["id"],
+                cluster_id="cls-port",
+                pulse_id=1,
+                channel_id="sa-ara",
+                channel_name="Al Arabiya English",
+                country="SA",
+                lang_src="en",
+                sentiment="negative",
+                stance="critical",
+                entities_json='["WTO"]',
+                verified_quote="Tariff levies rose across ports today.",
+                created_at=now - timedelta(minutes=24),
+            )
+            h_second = SignalHit(
+                mission_id=w1["id"],
+                cluster_id="cls-port",
+                pulse_id=2,
+                channel_id="us-cbs",
+                channel_name="CBS News 24/7",
+                country="US",
+                lang_src="en",
+                sentiment="neutral",
+                stance="supportive",
+                entities_json='["USTR"]',
+                verified_quote="Officials defended port tariff levies.",
+                created_at=now - timedelta(minutes=6),
+            )
+            s.add_all([h_first, h_second])
+            s.commit()
+            first_hit_id = h_first.id
+            second_hit_id = h_second.id
+        finally:
+            s.close()
+
+        # 2. Multi-Series Explore: compare Watch ID + ad-hoc term ("Inflation")
+        r_exp = client.get(f"/api/explore?q={w1['id']},Inflation&hours_back=6")
+        assert r_exp.status_code == 200
+        exp = r_exp.json()
+        assert len(exp["series"]) == 2
+        assert exp["total_segments_denominator"] == 10
+        s_watch = exp["series"][0]
+        assert s_watch["total_hits"] == 2
+        assert s_watch["rising_angles"][0]["pickup_lag_min"] == pytest.approx(18.0, abs=0.5)
+        assert max(pt["index_0_100"] for s_it in exp["series"] for pt in s_it["timeline"]) == 100
+
+        # 3. Research-Grade Exports: Apache Parquet, Tidy CSV, NDJSON, and Codebook
+        r_pq_panel = client.get(
+            f"/api/exports/panel?q={w1['id']},Inflation&hours_back=6&format=parquet"
+        )
+        assert r_pq_panel.status_code == 200
+        panel_table = pq.read_table(io.BytesIO(r_pq_panel.content))
+        assert "segments_denominator_n" in panel_table.column_names
+        assert "net_stance_score" in panel_table.column_names
+        assert panel_table.num_rows >= 8
+
+        r_pq_utt = client.get(
+            f"/api/exports/utterances?mission_ids={w1['id']}&format=parquet"
+        )
+        assert r_pq_utt.status_code == 200
+        utt_table = pq.read_table(io.BytesIO(r_pq_utt.content))
+        assert utt_table.num_rows == 2
+        lags = utt_table.column("first_mover_lag_sec").to_pylist()
+        assert any(lag > 1000 for lag in lags)
+
+        r_csv = client.get(f"/api/exports/utterances?mission_ids={w1['id']}&format=csv")
+        assert r_csv.status_code == 200
+        assert "first_mover_lag_sec" in r_csv.text
+
+        r_ndjson = client.get(f"/api/exports/utterances?mission_ids={w1['id']}&format=ndjson")
+        assert r_ndjson.status_code == 200
+        assert len(r_ndjson.text.strip().splitlines()) == 2
+
+        r_cb = client.get("/api/exports/codebook")
+        assert r_cb.status_code == 200
+        assert "python_polars" in r_cb.json()["code_snippets"]
+        assert "r_tidyverse_quanteda" in r_cb.json()["code_snippets"]
+
+        # 4. Modern Protocols: A2A v1.0 Agent Card + JSON-RPC + Resumable Last-Event-ID SSE
+        r_card = client.get("/.well-known/agent.json")
+        assert r_card.status_code == 200
+        assert r_card.json()["protocolVersion"] == "1.0"
+
+        r_a2a = client.post(
+            "/a2a",
+            json={
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "method": "message/send",
+                "params": {"data": {"queries": [w1["id"]], "hours_back": 6}},
+            },
+        )
+        assert r_a2a.status_code == 200
+        task_res = r_a2a.json()["result"]
+        assert task_res["status"]["state"] == "completed"
+
+        r_sse = client.get(
+            f"/api/events/stream?watch_id={w1['id']}&once=true",
+            headers={"Last-Event-ID": f"hit-{first_hit_id}"},
+        )
+        assert r_sse.status_code == 200
+        assert f"id: hit-{second_hit_id}" in r_sse.text
+        assert f"id: hit-{first_hit_id}" not in r_sse.text
+
+    # 5. CloudEvents v1.0 + HMAC-SHA256 Signed Webhook Verification
+    async def _verify_cloudevents_hmac() -> None:
+        fake_client = MagicMock()
+        fake_resp = MagicMock()
+        fake_resp.raise_for_status = MagicMock()
+        fake_client.post = AsyncMock(return_value=fake_resp)
+        cfg = Settings(
+            alert_webhook_url="https://events.enterprise.example/ingest",
+            alert_webhook_secret="super-secret-hmac-key",
+        )
+        ok = await dispatch_outbound_alert_webhook(
+            {
+                "id": 99,
+                "mission_id": "msn-test",
+                "alert_type": "regime_breakout",
+                "regime_state": "breakout",
+                "severity": "high",
+                "headline": "Tariff Surge",
+                "detail": "3.2x baseline",
+            },
+            settings=cfg,
+            client=fake_client,
+        )
+        assert ok is True
+        sent_headers = fake_client.post.call_args.kwargs["headers"]
+        assert sent_headers["Content-Type"] == "application/cloudevents+json"
+        assert sent_headers["X-TVGarden-Signature-256"].startswith("sha256=")
+        sent_body = json.loads(fake_client.post.call_args.kwargs["content"].decode("utf-8"))
+        assert sent_body["specversion"] == "1.0"
+        assert sent_body["type"] == "io.tvgarden.signal.regime_breakout"
+
+    asyncio.run(_verify_cloudevents_hmac())

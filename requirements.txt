@@ -10,4 +10,6 @@ numpy>=2.0.0
 onnxruntime>=1.19.0
 faster-whisper>=1.2.0
 python-multipart>=0.0.9
+pyarrow>=18.0.0
+fastmcp>=4.2.6
 pytest>=8.0.0

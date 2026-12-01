@@ -9,9 +9,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@tanstack/react-query": "^5.108.4",
+    "cmdk": "^1.1.1",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "react-resizable-panels": "^4.24.3",
+    "sonner": "^2.0.8",
+    "streamdown": "^2.8.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",

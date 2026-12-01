@@ -37,6 +37,7 @@ export interface RetentionSnapshot {
 
 export interface SystemStatus {
   ingestion_running: boolean;
+  ambient_pinned?: boolean;
   active_workers: number;
   max_active_streams: number;
   auto_infill_benched?: boolean;
@@ -205,6 +206,197 @@ export interface BaselineMovement {
   timeline: BaselineTimelinePoint[];
 }
 
+export interface CoverageGapAction {
+  type: "open_streams" | "clear_scope" | "start_ingestion" | "apply_basket";
+  label: string;
+  basket_id?: string;
+  pack_id?: string;
+}
+
+export interface MissionCoverage {
+  ingestion_running: boolean;
+  basket_id?: string | null;
+  basket_name?: string;
+  is_custom_bucket_bound?: boolean;
+  total_active_channels: number;
+  matching_active_channels: number;
+  countries: string[];
+  languages: string[];
+  categories: string[];
+  channel_sample: string[];
+  summary: string;
+  gap_hint: string | null;
+  gap_action: CoverageGapAction | null;
+}
+
+export interface WatchSurfaceSummary {
+  headline_takeaway: string;
+  net_stance_score: number;
+  stance_label: string;
+  stance_breakdown_pct: {
+    supportive: number;
+    neutral: number;
+    critical: number;
+    n: number;
+  };
+  top_angles: {
+    id: string;
+    title: string;
+    hit_count: number;
+    first_channel: string;
+    channel_diversity: number;
+  }[];
+}
+
+export interface DiscoverySuggestion {
+  id: string;
+  kind: "framing" | "spinoff" | "counterpoint" | "rescan" | "coverage";
+  label: string;
+  description: string;
+  action_type:
+    | "prompt"
+    | "spawn_watch"
+    | "rescan"
+    | "open_streams"
+    | "clear_scope"
+    | "start_ingestion"
+    | "apply_basket";
+  payload: Record<string, unknown>;
+}
+
+export interface SpottedTopic {
+  topic: string;
+  mentions: number;
+  channels: string[];
+  prompt: string;
+  ask_prompt: string;
+}
+
+export interface CuratedIdea {
+  title: string;
+  subtitle: string;
+  action_type: "spawn_watch" | "prompt";
+  prompt: string;
+}
+
+export interface GlobalDiscoveryResponse {
+  ingestion_running: boolean;
+  active_channels_count: number;
+  recent_pulses_sampled: number;
+  spotted_on_air: SpottedTopic[];
+  curated_ideas: CuratedIdea[];
+}
+
+export interface ExploreTimelinePoint {
+  bucket_utc: string;
+  segments_n: number;
+  hits_k: number;
+  airtime_share_pct: number;
+  index_0_100: number;
+  supportive_n: number;
+  neutral_n: number;
+  critical_n: number;
+  net_stance_score: number;
+}
+
+export interface ExploreOutletItem {
+  channel_id: string;
+  channel_name: string;
+  country: string;
+  hits: number;
+  relative_bar_pct: number;
+  net_stance_score: number;
+}
+
+export interface ExploreRisingAngle {
+  id: string;
+  title: string;
+  hit_count: number;
+  channel_diversity: number;
+  first_seen_channel: string;
+  pickup_lag_min: number | null;
+  velocity_score: number;
+  badge: string;
+}
+
+export interface ExploreSeries {
+  id: string;
+  query: string;
+  label: string;
+  kind: "watch" | "term";
+  watch_status: string | null;
+  color: string;
+  total_hits: number;
+  average_share_pct: number;
+  average_index: number;
+  delta_pct: number;
+  net_stance_score: number;
+  stance_breakdown: {
+    supportive: number;
+    neutral: number;
+    critical: number;
+  };
+  countries: { country: string; hits: number }[];
+  outlets: ExploreOutletItem[];
+  rising_angles: ExploreRisingAngle[];
+  sample_quotes: {
+    id: number;
+    channel_name: string;
+    country: string;
+    quote: string;
+    stance: string;
+    sentiment: string;
+    audio_url: string | null;
+    created_at: string | null;
+  }[];
+  timeline: ExploreTimelinePoint[];
+}
+
+export interface ExploreComparisonResponse {
+  window_mode: "live" | "last_active";
+  anchor_utc: string;
+  hours_back: number;
+  bucket_minutes: number;
+  total_segments_denominator: number;
+  peak_share_pct: number;
+  scope: {
+    basket_id: string | null;
+    countries: string[];
+    languages: string[];
+  };
+  buckets_utc: string[];
+  series: ExploreSeries[];
+}
+
+export interface CodebookResponse {
+  standard: string;
+  generated_at_utc: string;
+  methodology: Record<string, string>;
+  datasets: Record<string, unknown>;
+  code_snippets: {
+    python_polars: string;
+    python_pandas: string;
+    r_tidyverse_quanteda: string;
+    duckdb_sql: string;
+  };
+}
+
+export interface McpInfoResponse {
+  protocol: string;
+  endpoint_path: string;
+  a2a_card_path?: string;
+  sse_stream_path?: string;
+  http_url: string;
+  stdio_script: string;
+  tools: { name: string; summary: string }[];
+  resources: string[];
+  prompts: string[];
+  client_configs: {
+    streamable_http: Record<string, unknown>;
+    stdio: Record<string, unknown>;
+  };
+}
+
 export interface SignalAlertItem {
   id: number;
   mission_id: string;
@@ -226,6 +418,7 @@ export interface MissionItem {
   objective_prompt: string;
   status: "active" | "paused" | "archived";
   channel_scope: {
+    basket_id?: string;
     countries?: string[];
     channel_ids?: string[];
     languages?: string[];
@@ -239,6 +432,9 @@ export interface MissionItem {
   created_at: string | null;
   updated_at: string | null;
   baseline?: BaselineMovement;
+  coverage?: MissionCoverage;
+  surface?: WatchSurfaceSummary;
+  suggestions?: DiscoverySuggestion[];
   clusters?: SignalCluster[];
   recent_hits?: SignalHit[];
 }

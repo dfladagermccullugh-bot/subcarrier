@@ -141,9 +141,12 @@ class Settings(BaseModel):
         default_factory=lambda: int(os.getenv("PULSE_RETENTION_HOURS", "24"))
     )
 
-    # Baseline Regime-Shift Alerts & Outbound Webhook
+    # Baseline Regime-Shift Alerts & Outbound Webhook (CloudEvents v1.0 + HMAC-SHA256)
     alert_webhook_url: str = Field(
         default_factory=lambda: os.getenv("ALERT_WEBHOOK_URL", "").strip()
+    )
+    alert_webhook_secret: str = Field(
+        default_factory=lambda: os.getenv("ALERT_WEBHOOK_SECRET", "").strip()
     )
     alert_cooldown_min: int = Field(
         default_factory=lambda: int(os.getenv("ALERT_COOLDOWN_MIN", "30"))

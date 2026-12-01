@@ -1550,6 +1550,215 @@ def delete_custom_basket(session: Session, basket_id: str) -> bool:
     return True
 
 
+def resolve_channels_for_basket_id(
+    session: Session,
+    basket_id: str,
+    limit: int = 25,
+) -> list[Channel]:
+    """
+    Non-destructively resolves the Channel list for any built-in pack ID or custom StreamBasket ID
+    without mutating global Channel.is_active flags.
+    """
+    ensure_builtin_baskets(session)
+    basket = session.get(StreamBasket, basket_id)
+    cap = max(1, min(100, int(limit or (basket.max_channels if basket else 25))))
+
+    if basket_id in STREAM_PACK_DEFINITIONS and (basket is None or basket.is_builtin):
+        all_candidates = session.query(Channel).filter(Channel.is_geo_blocked.is_(False)).all()
+        clean_pool = [c for c in all_candidates if c.source_tier != "non_news"]
+        if basket_id == "global_english":
+            pool = [
+                c
+                for c in clean_pool
+                if c.category in {"news", "business", "legislative"}
+                and c.source_tier != "local_subchannel"
+                and _is_clean_eng(c)
+            ]
+            pool.sort(key=lambda c: _pref_rank(c, PREFERRED_ENGLISH_NEWS_PATTERNS))
+            return pool[:cap]
+        if basket_id == "multilingual_osint":
+            quotas: list[tuple[str, int, tuple[str, ...]]] = [
+                ("eng", max(6, cap // 3), PREFERRED_ENGLISH_NEWS_PATTERNS),
+                ("ara", max(4, cap // 5), ("al jazeera", "al arabiya", "al hadath", "al araby", "al ghad", "al ekhbariya")),
+                ("spa", max(4, cap // 6), ("dw", "france 24", "rt", "adn 40", "24", "noticias", "milenio", "tn")),
+                ("fra", max(4, cap // 6), ("france 24", "bfm", "africanews", "tv5", "cgtn french", "al24")),
+                ("rus", max(3, cap // 8), ("rt", "mir 24", "rbc", "izvestia", "360")),
+                ("zho", max(2, cap // 10), ("cgtn", "cctv", "phoenix", "tvbs", "cti")),
+            ]
+            chosen: list[Channel] = []
+            picked_ids: set[str] = set()
+            for lang_code, quota, pats in quotas:
+                lang_pool = [
+                    c
+                    for c in clean_pool
+                    if c.id not in picked_ids
+                    and c.category in {"news", "business", "legislative"}
+                    and (_is_clean_eng(c) if lang_code == "eng" else channel_matches_languages(c.languages, [lang_code]))
+                ]
+                lang_pool.sort(key=lambda c: _pref_rank(c, pats))
+                for ch in lang_pool[:quota]:
+                    if len(chosen) < cap:
+                        chosen.append(ch)
+                        picked_ids.add(ch.id)
+            return chosen
+        if basket_id == "us_national_civic":
+            regional = [
+                c
+                for c in clean_pool
+                if c.country == "US"
+                and c.region is not None
+                and c.source_tier != "local_subchannel"
+                and (_is_clean_eng(c) or not c.languages)
+            ]
+            regional.sort(
+                key=lambda c: (
+                    0 if c.category in {"news", "legislative"} else 1,
+                    0 if c.region in {"US-WA", "US-DC/WA"} else 1,
+                    -c.health_score,
+                    c.name,
+                )
+            )
+            us_national = [
+                c
+                for c in clean_pool
+                if c.country == "US"
+                and c.category in {"news", "business", "legislative"}
+                and c.source_tier != "local_subchannel"
+                and _is_clean_eng(c)
+            ]
+            us_national.sort(key=lambda c: _pref_rank(c, PREFERRED_ENGLISH_NEWS_PATTERNS))
+            chosen = []
+            picked_ids = set()
+            for ch in regional[: min(len(regional), max(10, cap // 2))] + us_national:
+                if len(chosen) >= cap:
+                    break
+                if ch.id not in picked_ids:
+                    chosen.append(ch)
+                    picked_ids.add(ch.id)
+            return chosen
+        if basket_id == "global_markets":
+            biz_pats = (
+                "bloomberg", "cnbc", "yahoo finance", "bfm business",
+                "al arabiya business", "asharq business", "cheddar", "business", "finance", "market",
+            )
+            biz_pool = [c for c in clean_pool if "business" in c.categories]
+            biz_pool.sort(key=lambda c: _pref_rank(c, biz_pats))
+            eng_news = [
+                c
+                for c in clean_pool
+                if c.category in {"news", "legislative"} and c.source_tier != "local_subchannel" and _is_clean_eng(c)
+            ]
+            eng_news.sort(key=lambda c: _pref_rank(c, PREFERRED_ENGLISH_NEWS_PATTERNS))
+            chosen = []
+            picked_ids = set()
+            for ch in biz_pool + eng_news:
+                if len(chosen) >= cap:
+                    break
+                if ch.id not in picked_ids:
+                    chosen.append(ch)
+                    picked_ids.add(ch.id)
+            return chosen
+
+    if basket is None:
+        return []
+
+    all_rows = session.query(Channel).all()
+    return select_channels_for_basket_criteria(
+        all_candidates=all_rows,
+        countries=basket.countries,
+        languages=basket.languages,
+        categories=basket.categories,
+        excluded_categories=basket.excluded_categories,
+        search_query=basket.search_query,
+        manual_channel_ids=basket.manual_channel_ids,
+        excluded_channel_ids=basket.excluded_channel_ids,
+        limit=cap,
+    )
+
+
+def reconcile_watch_driven_channels(
+    session: Session,
+    max_active_streams: int = 25,
+) -> dict[str, Any]:
+    """
+    Ensures active TV channels reflect the union of Channel Buckets assigned to currently
+    active (`ON`) Watches while respecting `max_active_streams` and pinned stations.
+    """
+    from .models import Mission
+
+    ensure_builtin_baskets(session)
+    active_missions = session.query(Mission).filter(Mission.status == "active").all()
+    explicit_bucket_ids = list(
+        dict.fromkeys(
+            str(m.channel_scope.get("basket_id")).strip()
+            for m in active_missions
+            if m.channel_scope and m.channel_scope.get("basket_id")
+        )
+    )
+
+    if explicit_bucket_ids:
+        # Interleave channels round-robin across all distinct Buckets requested by ON Watches
+        bucket_lists = [
+            resolve_channels_for_basket_id(session, bid, limit=max_active_streams)
+            for bid in explicit_bucket_ids
+        ]
+        bucket_lists = [bl for bl in bucket_lists if bl]
+        if bucket_lists:
+            has_default_watch = any(
+                not (m.channel_scope or {}).get("basket_id") for m in active_missions
+            )
+            if has_default_watch:
+                active_bsk = (
+                    session.query(StreamBasket)
+                    .filter(StreamBasket.is_active_basket.is_(True))
+                    .first()
+                )
+                if active_bsk and active_bsk.id not in explicit_bucket_ids:
+                    bucket_lists.append(
+                        resolve_channels_for_basket_id(session, active_bsk.id, limit=max_active_streams)
+                    )
+
+            chosen_ids: list[str] = []
+            seen: set[str] = set()
+            idx_map = {i: 0 for i in range(len(bucket_lists))}
+            while len(chosen_ids) < max_active_streams:
+                progressed = False
+                for i, bl in enumerate(bucket_lists):
+                    pos = idx_map[i]
+                    if pos < len(bl):
+                        idx_map[i] = pos + 1
+                        cid = bl[pos].id
+                        if cid not in seen:
+                            chosen_ids.append(cid)
+                            seen.add(cid)
+                            progressed = True
+                            if len(chosen_ids) >= max_active_streams:
+                                break
+                if not progressed:
+                    break
+
+            if chosen_ids:
+                chosen_set = set(chosen_ids)
+                for ch in session.query(Channel).all():
+                    if ch.id in chosen_set:
+                        ch.is_active = True
+                        ch.consecutive_failures = 0
+                    elif ch.is_active and not ch.is_pinned_rt:
+                        ch.is_active = False
+                session.commit()
+
+    armed_count = session.query(Channel).filter(Channel.is_active.is_(True)).count()
+    if armed_count == 0 and active_missions:
+        apply_stream_pack(session, pack_id="global_english", limit=max_active_streams, replace_existing=True)
+        armed_count = session.query(Channel).filter(Channel.is_active.is_(True)).count()
+
+    return {
+        "active_watch_count": len(active_missions),
+        "explicit_bucket_ids": explicit_bucket_ids,
+        "armed_channel_count": int(armed_count),
+    }
+
+
 def pick_scoped_infill_standby(
     session: Session,
     benched_channel_id: str,

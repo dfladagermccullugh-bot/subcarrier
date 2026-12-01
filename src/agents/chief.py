@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -286,7 +287,7 @@ class ChiefAgent:
                     db.query(ChatMessage)
                     .filter(ChatMessage.session_id == session_id)
                     .order_by(ChatMessage.id.desc())
-                    .limit(16)
+                    .limit(28)
                     .all()
                 )
                 return [(r.role, r.content) for r in reversed(recent_rows[:-1])]
@@ -301,8 +302,9 @@ class ChiefAgent:
             reply_text = await self._offline_command_router(clean_msg, tool_events)
         else:
             messages: list[dict[str, Any]] = [{"role": "system", "content": CHIEF_SYSTEM_PROMPT}]
-            for role, content in history:
-                if role in {"user", "assistant"}:
+            compacted_history = self._compact_history_if_needed(history)
+            for role, content in compacted_history:
+                if role in {"user", "assistant", "system"}:
                     messages.append({"role": role, "content": content})
             messages.append({"role": "user", "content": clean_msg})
 
@@ -383,7 +385,13 @@ class ChiefAgent:
                     "agent_activity",
                     {"tool": fn_name, "args": args, "state": "running"},
                 )
-                result = await self._execute_tool(fn_name, args)
+                try:
+                    result = await asyncio.wait_for(self._execute_tool(fn_name, args), timeout=30.0)
+                except asyncio.TimeoutError:
+                    result = {"error": f"Tool '{fn_name}' exceeded 30s execution budget"}
+                except Exception as tool_exc:
+                    logger.warning("Chief tool '%s' error: %s", fn_name, tool_exc)
+                    result = {"error": f"Tool '{fn_name}' failed: {tool_exc}"}
                 summary_event = {"tool": fn_name, "args": args, "result_preview": self._summarize_tool_result(fn_name, result)}
                 tool_events.append(summary_event)
                 await self.bus.publish("agent_activity", {**summary_event, "state": "done"})
@@ -398,6 +406,40 @@ class ChiefAgent:
                 )
 
         return "Completed multi-step mission operations. Check your active Mission Dossiers on the right."
+
+    def _compact_history_if_needed(
+        self,
+        history: list[tuple[str, str]],
+        max_recent_turns: int = 8,
+        char_budget: int = 12_000,
+    ) -> list[tuple[str, str]]:
+        """
+        Automatically condenses older session turns when conversation history grows large,
+        preserving key directives and findings while preventing context-window bloat.
+        """
+        total_chars = sum(len(c or "") for _, c in history)
+        if len(history) <= max_recent_turns and total_chars <= char_budget:
+            return history
+
+        older = history[:-max_recent_turns]
+        recent = history[-max_recent_turns:]
+        digest_lines: list[str] = []
+        for role, content in older[-16:]:
+            one_line = " ".join((content or "").strip().split())
+            if len(one_line) > 180:
+                one_line = one_line[:177] + "..."
+            digest_lines.append(f"- {role}: {one_line}")
+
+        summary_block = (
+            "[Compacted earlier session context]\n" + "\n".join(digest_lines)
+            if digest_lines
+            else ""
+        )
+        out: list[tuple[str, str]] = []
+        if summary_block:
+            out.append(("system", summary_block))
+        out.extend(recent)
+        return out
 
     def _summarize_tool_result(self, fn_name: str, res: dict[str, Any]) -> str:
         if fn_name == "spawn_mission" and res.get("mission"):

@@ -1,8 +1,117 @@
 @import "tailwindcss";
+@source "../node_modules/streamdown/dist/*.js";
 
 @layer base {
+  :root {
+    color-scheme: dark;
+    font-family:
+      -apple-system,
+      BlinkMacSystemFont,
+      "SF Pro Text",
+      "Inter",
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
   * {
     scrollbar-width: thin;
-    scrollbar-color: #27272a transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
   }
+
+  body {
+    background-color: #0d0d10;
+    color: #f4f4f6;
+    selection-background-color: rgba(52, 211, 153, 0.25);
+  }
+
+  ::selection {
+    background: rgba(52, 211, 153, 0.24);
+    color: #ffffff;
+  }
+}
+
+/* Editorial prose overrides for calm Apple Notes readability */
+.editorial-prose {
+  font-size: 15px;
+  line-height: 1.72;
+  color: #e4e4e7;
+}
+
+.editorial-prose h1,
+.editorial-prose h2 {
+  font-size: 1.08rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: #fafafa;
+  margin-top: 1.35rem;
+  margin-bottom: 0.45rem;
+}
+
+.editorial-prose h1:first-child,
+.editorial-prose h2:first-child {
+  margin-top: 0;
+}
+
+.editorial-prose h3,
+.editorial-prose h4 {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: #f4f4f5;
+  margin-top: 1.1rem;
+  margin-bottom: 0.35rem;
+}
+
+.editorial-prose p {
+  margin-bottom: 0.85rem;
+}
+
+.editorial-prose ul,
+.editorial-prose ol {
+  margin-top: 0.4rem;
+  margin-bottom: 0.95rem;
+  padding-left: 1.25rem;
+}
+
+.editorial-prose li {
+  margin-bottom: 0.45rem;
+}
+
+.editorial-prose strong {
+  font-weight: 600;
+  color: #fafafa;
+}
+
+.editorial-prose blockquote {
+  border-left: 2px solid rgba(52, 211, 153, 0.55);
+  padding-left: 0.95rem;
+  margin: 0.95rem 0;
+  color: #d4d4d8;
+  font-style: normal;
+}
+
+/* cmdk Command Palette styling */
+[cmdk-root] {
+  width: 100%;
+}
+
+[cmdk-group-heading] {
+  padding: 0.5rem 0.75rem 0.3rem;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: #71717a;
+}
+
+[cmdk-item] {
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+[cmdk-item][data-selected="true"] {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
 }

@@ -13,7 +13,7 @@ import httpx
 from ..config import Settings, get_settings
 from ..core.bus import EventBus, get_event_bus
 from ..ingestion.vad_chunker import promote_hit_clip
-from ..storage.catalog import expand_lang_variants
+from ..storage.catalog import expand_lang_variants, resolve_channels_for_basket_id
 from ..storage.models import (
     Channel,
     Mission,
@@ -351,9 +351,22 @@ class MissionEngine:
         if pulse_id:
             await self.evaluate_pulse_gate1(int(pulse_id))
 
-    def _pulse_in_mission_scope(self, pulse: TranscriptPulse, ch: Optional[Channel], scope: dict[str, Any]) -> bool:
+    def _pulse_in_mission_scope(
+        self,
+        pulse: TranscriptPulse,
+        ch: Optional[Channel],
+        scope: dict[str, Any],
+        session: Optional[Any] = None,
+    ) -> bool:
         if not scope:
             return True
+        basket_id = scope.get("basket_id")
+        if basket_id and session is not None:
+            allowed_ids = {
+                c.id for c in resolve_channels_for_basket_id(session, str(basket_id), limit=80)
+            }
+            if allowed_ids and pulse.channel_id not in allowed_ids:
+                return False
         ch_ids = scope.get("channel_ids")
         if ch_ids and pulse.channel_id not in ch_ids:
             return False
@@ -409,7 +422,7 @@ class MissionEngine:
 
             audits: list[PrefilterAudit] = []
             for m in missions:
-                if not self._pulse_in_mission_scope(pulse, ch, m.channel_scope):
+                if not self._pulse_in_mission_scope(pulse, ch, m.channel_scope, session=session):
                     continue
 
                 bm25_hit = fts5_pulse_matches_terms(
@@ -1148,6 +1161,109 @@ class MissionEngine:
                 session.close()
 
         return await run_db(_get_mission_sync)
+
+    async def update_mission_harness(
+        self,
+        mission_id: str,
+        *,
+        status: Optional[str] = None,
+        title: Optional[str] = None,
+        objective_prompt: Optional[str] = None,
+        channel_scope: Optional[dict[str, Any]] = None,
+        bm25_keywords: Optional[list[str]] = None,
+        exemplar_phrases: Optional[list[str]] = None,
+        rescan_minutes: int = 0,
+    ) -> Optional[dict[str, Any]]:
+        cleaned_keywords: Optional[list[str]] = None
+        if bm25_keywords is not None:
+            cleaned_keywords = list(
+                dict.fromkeys(str(k).strip() for k in bm25_keywords if str(k).strip())
+            )[:32]
+
+        cleaned_exemplars: Optional[list[str]] = None
+        new_emb_blob: Optional[bytes] = None
+        recompute_embeddings = False
+        if exemplar_phrases is not None:
+            cleaned_exemplars = [str(p).strip() for p in exemplar_phrases if str(p).strip()][:8]
+            recompute_embeddings = True
+
+        if recompute_embeddings and cleaned_exemplars:
+            new_emb_blob = await self.embedder.embed_texts(cleaned_exemplars, is_query=True)
+
+        def _apply_sync() -> Optional[dict[str, Any]]:
+            session = get_session(get_engine())
+            try:
+                m = session.get(Mission, mission_id)
+                if not m:
+                    return None
+                if status in {"active", "paused", "archived"}:
+                    m.status = status
+                if title is not None and title.strip():
+                    m.title = title.strip()[:120]
+                if objective_prompt is not None and objective_prompt.strip():
+                    m.objective_prompt = objective_prompt.strip()
+                if channel_scope is not None:
+                    m.channel_scope_json = json.dumps(channel_scope)
+                if cleaned_keywords is not None:
+                    m.bm25_keywords_json = json.dumps(cleaned_keywords)
+                if cleaned_exemplars is not None:
+                    m.exemplar_phrases_json = json.dumps(cleaned_exemplars)
+                    m.exemplar_embeddings_blob = new_emb_blob
+                m.updated_at = datetime.now(timezone.utc)
+                session.commit()
+                d = m.to_dict()
+                d["baseline"] = compute_mission_baseline_movement(session, m)
+                return d
+            finally:
+                session.close()
+
+        out = await run_db(_apply_sync)
+        if out is None:
+            return None
+
+        await self.bus.publish("mission_updated", out)
+        if rescan_minutes > 0:
+            asyncio.create_task(self._retroactive_scan(mission_id, rescan_minutes))
+        return out
+
+    async def recompile_mission_anchors(
+        self,
+        mission_id: str,
+        objective_prompt_override: Optional[str] = None,
+        rescan_minutes: int = 90,
+    ) -> Optional[dict[str, Any]]:
+        def _read_current_sync() -> Optional[tuple[str, str]]:
+            session = get_session(get_engine())
+            try:
+                m = session.get(Mission, mission_id)
+                if not m:
+                    return None
+                return (m.title, m.objective_prompt)
+            finally:
+                session.close()
+
+        existing = await run_db(_read_current_sync)
+        if existing is None:
+            return None
+
+        next_prompt = (
+            objective_prompt_override.strip()
+            if objective_prompt_override and objective_prompt_override.strip()
+            else existing[1]
+        )
+        spec = await self._expand_mission_spec(next_prompt)
+        bm25_keywords = [str(k).strip() for k in spec.get("bm25_keywords", []) if str(k).strip()][:24]
+        exemplars = [str(p).strip() for p in spec.get("exemplar_phrases", []) if str(p).strip()][:6]
+        if next_prompt not in exemplars:
+            exemplars.insert(0, next_prompt)
+
+        return await self.update_mission_harness(
+            mission_id,
+            objective_prompt=next_prompt,
+            bm25_keywords=bm25_keywords,
+            exemplar_phrases=exemplars,
+            rescan_minutes=rescan_minutes,
+        )
 
     def _delete_mission_sync(self, mission_id: str) -> bool:
         session = get_session(get_engine())

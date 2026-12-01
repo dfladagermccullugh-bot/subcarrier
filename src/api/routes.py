@@ -7,21 +7,35 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
 
 from ..agents.baseline import compute_mission_baseline_movement
 from ..agents.chief import ChiefAgent
+from ..agents.discovery import (
+    compute_global_discovery,
+    compute_mission_coverage,
+    compute_mission_suggestions,
+    compute_watch_surface_summary,
+)
 from ..agents.embeddings import EmbeddingClient
 from ..agents.mission_worker import MissionEngine
+from ..analytics.compare import explore_and_compare_signals_sync
+from ..analytics.exports import (
+    build_codebook_payload,
+    serialize_panel_export,
+    serialize_utterances_export,
+)
 from ..asr.router import ASRRouter
 from ..config import ROOT_DIR, Settings, get_settings
 from ..core.bus import get_event_bus
 from ..ingestion.supervisor import StreamSupervisor, probe_channel_stream
+from .mcp_server import MCP_EXPOSED_CAPABILITIES, build_mcp_server
+from .protocols import build_a2a_agent_card, handle_a2a_jsonrpc, stream_resumable_sse
 from ..storage.catalog import (
     NON_OSINT_CATEGORIES,
     add_custom_channel,
@@ -34,6 +48,7 @@ from ..storage.catalog import (
     list_baskets,
     list_stream_packs,
     preview_basket_spec,
+    reconcile_watch_driven_channels,
     seed_catalog_if_empty,
     upsert_custom_basket,
 )
@@ -82,6 +97,43 @@ class AppRuntime:
             settings=self.settings,
             bus=self.bus,
         )
+        # True when operator explicitly leaves ambient streams running even with 0 ON Watches
+        self.ambient_pinned: bool = False
+
+    async def sync_streams_to_watches(self, auto_manage_supervisor: bool = True) -> dict[str, Any]:
+        """
+        Demand-driven stream reconciliation:
+          - Unions Channel Buckets across all currently ON (`active`) Watches.
+          - Auto-starts live stream listening when >=1 Watch is ON (if STT keys exist).
+          - Auto-pauses stream listening when 0 Watches remain ON (unless `ambient_pinned` is True).
+        """
+        def _reconcile_db() -> dict[str, Any]:
+            s = get_session(get_engine())
+            try:
+                return reconcile_watch_driven_channels(
+                    s, max_active_streams=self.settings.max_active_streams
+                )
+            finally:
+                s.close()
+
+        rec = await run_db(_reconcile_db)
+        if auto_manage_supervisor:
+            if rec["active_watch_count"] > 0:
+                if self.settings.configured_asr_providers():
+                    if not self.supervisor.is_running:
+                        await self.supervisor.start()
+                    await self.supervisor.trigger_reconcile()
+            elif not self.ambient_pinned:
+                if self.supervisor.is_running:
+                    await self.supervisor.stop()
+        elif self.supervisor.is_running:
+            await self.supervisor.trigger_reconcile()
+
+        return {
+            **rec,
+            "ingestion_running": self.supervisor.is_running,
+            "ambient_pinned": self.ambient_pinned,
+        }
 
     def reload_settings(self) -> None:
         new_settings = get_settings(reload=True)
@@ -95,6 +147,8 @@ class AppRuntime:
 
 
 runtime = AppRuntime()
+mcp_server = build_mcp_server(lambda: runtime)
+mcp_http_app = mcp_server.http_app(path="/", stateless_http=True)
 
 
 def _seed_startup_catalog() -> None:
@@ -119,7 +173,8 @@ async def lifespan(_app: FastAPI):
         logger.info("StreamSupervisor standing by until engaged via UI or /api/ingestion/start.")
 
     try:
-        yield
+        async with mcp_http_app.lifespan(_app):
+            yield
     finally:
         await runtime.supervisor.stop()
         await runtime.retention_worker.stop()
@@ -145,6 +200,7 @@ app.add_middleware(
 CLIPS_DIR = get_settings().clips_dir
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/clips", StaticFiles(directory=str(CLIPS_DIR)), name="clips")
+app.mount("/mcp", mcp_http_app, name="mcp")
 
 
 # --- Request Schemas ---
@@ -158,16 +214,34 @@ class ChatRequest(BaseModel):
 class CreateMissionRequest(BaseModel):
     objective_prompt: str
     title: Optional[str] = None
+    basket_id: Optional[str] = None
     countries: Optional[list[str]] = None
     channel_ids: Optional[list[str]] = None
     languages: Optional[list[str]] = None
     categories: Optional[list[str]] = None
+    auto_start_streams: bool = False
 
 
 class UpdateMissionRequest(BaseModel):
     status: Optional[str] = None
     title: Optional[str] = None
+    objective_prompt: Optional[str] = None
     channel_scope: Optional[dict[str, Any]] = None
+    basket_id: Optional[str] = None
+    bm25_keywords: Optional[list[str]] = None
+    exemplar_phrases: Optional[list[str]] = None
+    rescan_minutes: int = 0
+    sync_streams: bool = False
+
+
+class ToggleWatchRequest(BaseModel):
+    enabled: bool
+    auto_manage_streams: bool = True
+
+
+class RecompileMissionRequest(BaseModel):
+    objective_prompt: Optional[str] = None
+    rescan_minutes: int = 90
 
 
 class UpsertBasketRequest(BaseModel):
@@ -301,6 +375,7 @@ def system_status() -> dict[str, Any]:
         sup = runtime.supervisor.status_snapshot()
         return {
             "ingestion_running": sup["running"],
+            "ambient_pinned": runtime.ambient_pinned,
             "active_workers": sup["active_workers"],
             "max_active_streams": sup["max_active_streams"],
             "auto_infill_benched": runtime.settings.auto_infill_benched,
@@ -325,21 +400,28 @@ def system_status() -> dict[str, Any]:
 
 
 @app.post("/api/ingestion/start")
-async def start_ingestion() -> dict[str, Any]:
+async def start_ingestion(pin_ambient: bool = True) -> dict[str, Any]:
     if not runtime.settings.configured_asr_providers():
         raise HTTPException(
             status_code=400,
             detail="Configure at least one STT API key (Soniox, Groq, Deepgram, ElevenLabs, or OpenRouter) before starting live ingestion.",
         )
+    if pin_ambient:
+        runtime.ambient_pinned = True
     await runtime.supervisor.start()
     await runtime.supervisor.trigger_reconcile()
-    return {"status": "started", "snapshot": runtime.supervisor.status_snapshot()}
+    return {
+        "status": "started",
+        "ambient_pinned": runtime.ambient_pinned,
+        "snapshot": runtime.supervisor.status_snapshot(),
+    }
 
 
 @app.post("/api/ingestion/stop")
 async def stop_ingestion() -> dict[str, Any]:
+    runtime.ambient_pinned = False
     await runtime.supervisor.stop()
-    return {"status": "stopped"}
+    return {"status": "stopped", "ambient_pinned": False}
 
 
 @app.get("/api/channels")
@@ -786,6 +868,7 @@ def list_missions(status: Optional[str] = None) -> dict[str, Any]:
         if status and status != "all":
             q = q.filter(Mission.status == status)
         missions = q.all()
+        ing_running = runtime.supervisor.is_running
 
         result_items = []
         for m in missions:
@@ -794,17 +877,26 @@ def list_missions(status: Optional[str] = None) -> dict[str, Any]:
                 session.query(SignalCluster)
                 .filter(SignalCluster.mission_id == m.id)
                 .order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc())
-                .limit(5)
+                .limit(8)
                 .all()
             )
             recent_hits = (
                 session.query(SignalHit)
                 .filter(SignalHit.mission_id == m.id)
                 .order_by(SignalHit.created_at.desc())
-                .limit(6)
+                .limit(12)
                 .all()
             )
-            d["baseline"] = compute_mission_baseline_movement(session, m)
+            baseline = compute_mission_baseline_movement(session, m)
+            coverage = compute_mission_coverage(session, m, ingestion_running=ing_running)
+            surface = compute_watch_surface_summary(m, baseline, clusters, recent_hits)
+            suggestions = compute_mission_suggestions(
+                session, m, baseline, clusters, recent_hits, coverage
+            )
+            d["baseline"] = baseline
+            d["coverage"] = coverage
+            d["surface"] = surface
+            d["suggestions"] = suggestions
             d["clusters"] = [c.to_dict() for c in clusters]
             d["recent_hits"] = [h.to_dict() for h in recent_hits]
             result_items.append(d)
@@ -819,6 +911,8 @@ async def create_mission(req: CreateMissionRequest) -> dict[str, Any]:
     if not req.objective_prompt.strip():
         raise HTTPException(status_code=400, detail="objective_prompt cannot be empty")
     scope: dict[str, Any] = {}
+    if req.basket_id and req.basket_id.strip():
+        scope["basket_id"] = req.basket_id.strip()
     if req.countries:
         scope["countries"] = req.countries
     if req.channel_ids:
@@ -832,7 +926,8 @@ async def create_mission(req: CreateMissionRequest) -> dict[str, Any]:
         title=req.title,
         channel_scope=scope,
     )
-    return mission
+    await runtime.sync_streams_to_watches(auto_manage_supervisor=req.auto_start_streams)
+    return await run_db(get_mission_detail, mission["id"])
 
 
 @app.get("/api/missions/{mission_id}")
@@ -856,8 +951,15 @@ def get_mission_detail(mission_id: str) -> dict[str, Any]:
             .limit(40)
             .all()
         )
+        baseline = compute_mission_baseline_movement(session, m)
+        coverage = compute_mission_coverage(session, m, ingestion_running=runtime.supervisor.is_running)
+        surface = compute_watch_surface_summary(m, baseline, clusters, hits)
+        suggestions = compute_mission_suggestions(session, m, baseline, clusters, hits, coverage)
         d = m.to_dict()
-        d["baseline"] = compute_mission_baseline_movement(session, m)
+        d["baseline"] = baseline
+        d["coverage"] = coverage
+        d["surface"] = surface
+        d["suggestions"] = suggestions
         d["clusters"] = [c.to_dict() for c in clusters]
         d["recent_hits"] = [h.to_dict() for h in hits]
         return d
@@ -867,34 +969,69 @@ def get_mission_detail(mission_id: str) -> dict[str, Any]:
 
 @app.patch("/api/missions/{mission_id}")
 async def update_mission(mission_id: str, req: UpdateMissionRequest) -> dict[str, Any]:
-    import json as _json
+    merged_scope = req.channel_scope
+    if req.basket_id is not None:
+        def _merge_basket() -> Optional[dict[str, Any]]:
+            s = get_session(get_engine())
+            try:
+                m = s.get(Mission, mission_id)
+                if not m:
+                    return None
+                base_sc = dict(req.channel_scope if req.channel_scope is not None else (m.channel_scope or {}))
+                if req.basket_id and req.basket_id.strip() and req.basket_id != "default":
+                    base_sc["basket_id"] = req.basket_id.strip()
+                else:
+                    base_sc.pop("basket_id", None)
+                return base_sc
+            finally:
+                s.close()
 
-    def _update_mission_sync() -> Optional[dict[str, Any]]:
-        session = get_session(get_engine())
-        try:
-            m = session.get(Mission, mission_id)
-            if not m:
-                return None
-            if req.status in {"active", "paused", "archived"}:
-                m.status = req.status
-            if req.title and req.title.strip():
-                m.title = req.title.strip()[:120]
-            if req.channel_scope is not None:
-                m.channel_scope_json = _json.dumps(req.channel_scope)
-            m.updated_at = datetime.now(timezone.utc)
-            session.commit()
-            d = m.to_dict()
-            d["baseline"] = compute_mission_baseline_movement(session, m)
-            return d
-        finally:
-            session.close()
+        merged_scope = await run_db(_merge_basket)
+        if merged_scope is None:
+            raise HTTPException(status_code=404, detail="Mission not found")
 
-    out = await run_db(_update_mission_sync)
+    out = await runtime.mission_engine.update_mission_harness(
+        mission_id,
+        status=req.status,
+        title=req.title,
+        objective_prompt=req.objective_prompt,
+        channel_scope=merged_scope,
+        bm25_keywords=req.bm25_keywords,
+        exemplar_phrases=req.exemplar_phrases,
+        rescan_minutes=req.rescan_minutes,
+    )
     if out is None:
         raise HTTPException(status_code=404, detail="Mission not found")
 
-    await runtime.bus.publish("mission_updated", out)
-    return out
+    await runtime.sync_streams_to_watches(auto_manage_supervisor=req.sync_streams)
+    return await run_db(get_mission_detail, mission_id)
+
+
+@app.post("/api/missions/{mission_id}/toggle")
+async def toggle_watch_endpoint(mission_id: str, req: ToggleWatchRequest) -> dict[str, Any]:
+    next_status = "active" if req.enabled else "paused"
+    out = await runtime.mission_engine.update_mission_harness(mission_id, status=next_status)
+    if out is None:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    streams = await runtime.sync_streams_to_watches(auto_manage_supervisor=req.auto_manage_streams)
+    detail = await run_db(get_mission_detail, mission_id)
+    return {"watch": detail, "streams": streams}
+
+
+@app.post("/api/missions/{mission_id}/recompile")
+async def recompile_mission_endpoint(
+    mission_id: str,
+    req: Optional[RecompileMissionRequest] = None,
+) -> dict[str, Any]:
+    cfg = req or RecompileMissionRequest()
+    out = await runtime.mission_engine.recompile_mission_anchors(
+        mission_id,
+        objective_prompt_override=cfg.objective_prompt,
+        rescan_minutes=cfg.rescan_minutes,
+    )
+    if out is None:
+        raise HTTPException(status_code=404, detail="Mission not found")
+    return await run_db(get_mission_detail, mission_id)
 
 
 @app.delete("/api/missions/{mission_id}")
@@ -902,7 +1039,137 @@ async def delete_mission(mission_id: str) -> dict[str, Any]:
     deleted = await runtime.mission_engine.delete_mission(mission_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Mission not found")
+    await runtime.sync_streams_to_watches(auto_manage_supervisor=False)
     return {"status": "deleted", "id": mission_id}
+
+
+@app.get("/api/explore")
+async def explore_signals_endpoint(
+    q: Optional[str] = None,
+    hours_back: int = Query(24, ge=1, le=336),
+    basket_id: Optional[str] = None,
+    countries: Optional[str] = None,
+    languages: Optional[str] = None,
+) -> dict[str, Any]:
+    queries = [item.strip() for item in (q or "").split(",") if item.strip()][:5]
+    country_list = [c.strip().upper() for c in (countries or "").split(",") if c.strip()] or None
+    lang_list = [l.strip().lower() for l in (languages or "").split(",") if l.strip()] or None
+
+    query_vecs: dict[str, Optional[bytes]] = {}
+    for q_item in queries:
+        if not q_item.startswith("msn-"):
+            query_vecs[q_item] = await runtime.embedder.embed_one(q_item, is_query=True)
+
+    def _run_sync() -> dict[str, Any]:
+        session = get_session(get_engine())
+        try:
+            return explore_and_compare_signals_sync(
+                session,
+                queries=queries,
+                hours_back=hours_back,
+                basket_id=basket_id,
+                countries=country_list,
+                languages=lang_list,
+                query_vectors=query_vecs,
+            )
+        finally:
+            session.close()
+
+    return await run_db(_run_sync)
+
+
+@app.get("/api/exports/panel")
+async def export_panel_endpoint(
+    q: Optional[str] = None,
+    hours_back: int = Query(24, ge=1, le=336),
+    basket_id: Optional[str] = None,
+    countries: Optional[str] = None,
+    languages: Optional[str] = None,
+    format: str = Query("parquet"),
+):
+    comparison = await explore_signals_endpoint(
+        q=q,
+        hours_back=hours_back,
+        basket_id=basket_id,
+        countries=countries,
+        languages=languages,
+    )
+    payload_bytes, media_type, filename = serialize_panel_export(comparison, fmt=format)
+    return Response(
+        content=payload_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/exports/utterances")
+async def export_utterances_endpoint(
+    mission_ids: Optional[str] = None,
+    hours_back: int = Query(168, ge=1, le=2160),
+    format: str = Query("parquet"),
+    limit: int = Query(5000, ge=1, le=20000),
+):
+    m_ids = [x.strip() for x in (mission_ids or "").split(",") if x.strip()] or None
+
+    def _exp_sync() -> tuple[bytes, str, str]:
+        session = get_session(get_engine())
+        try:
+            return serialize_utterances_export(
+                session,
+                mission_ids=m_ids,
+                hours_back=hours_back,
+                fmt=format,
+                limit=limit,
+            )
+        finally:
+            session.close()
+
+    payload_bytes, media_type, filename = await run_db(_exp_sync)
+    return Response(
+        content=payload_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/exports/codebook")
+def export_codebook_endpoint(request: Request, q: Optional[str] = None) -> dict[str, Any]:
+    base_url = str(request.base_url).rstrip("/")
+    return build_codebook_payload(base_url, sample_query=q or "")
+
+
+@app.get("/.well-known/agent.json")
+@app.get("/.well-known/agent-card.json")
+def get_a2a_agent_card(request: Request) -> dict[str, Any]:
+    return build_a2a_agent_card(str(request.base_url).rstrip("/"))
+
+
+@app.post("/a2a")
+async def a2a_jsonrpc_endpoint(req: Request) -> dict[str, Any]:
+    body = await req.json()
+    return await handle_a2a_jsonrpc(body, runtime)
+
+
+@app.get("/api/events/stream")
+async def sse_events_endpoint(
+    watch_id: Optional[str] = None,
+    once: bool = False,
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+):
+    return StreamingResponse(
+        stream_resumable_sse(
+            runtime,
+            watch_id=watch_id,
+            last_event_id=last_event_id,
+            once_for_test=once,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/missions/{mission_id}/synthesize")
@@ -975,6 +1242,44 @@ async def acknowledge_signal_alerts(req: AckAlertsRequest) -> dict[str, Any]:
 @app.post("/api/storage/compact")
 async def trigger_storage_compaction() -> dict[str, Any]:
     return await runtime.retention_worker.run_once()
+
+
+@app.get("/api/discovery")
+def get_discovery_endpoint() -> dict[str, Any]:
+    session = get_session(get_engine())
+    try:
+        return compute_global_discovery(session, ingestion_running=runtime.supervisor.is_running)
+    finally:
+        session.close()
+
+
+@app.get("/api/mcp/info")
+def get_mcp_info_endpoint() -> dict[str, Any]:
+    host_port = runtime.settings.api_port
+    http_url = f"http://localhost:{host_port}/mcp/"
+    stdio_script = str((ROOT_DIR / "mcp_stdio.py").resolve())
+    return {
+        **MCP_EXPOSED_CAPABILITIES,
+        "http_url": http_url,
+        "stdio_script": stdio_script,
+        "client_configs": {
+            "streamable_http": {
+                "mcpServers": {
+                    "tv-garden": {
+                        "url": http_url,
+                    }
+                }
+            },
+            "stdio": {
+                "mcpServers": {
+                    "tv-garden": {
+                        "command": "python",
+                        "args": [stdio_script],
+                    }
+                }
+            },
+        },
+    }
 
 
 @app.get("/api/hits")
@@ -1154,7 +1459,9 @@ if (WEB_DIST / "assets").exists():
 
 @app.get("/{full_path:path}")
 def serve_spa_fallback(full_path: str):
-    if full_path.startswith(("api/", "clips/", "ws/")):
+    if full_path in {"mcp", "a2a"} or full_path.startswith(
+        ("api/", "clips/", "ws/", "mcp/", ".well-known/")
+    ):
         raise HTTPException(status_code=404, detail="Not found")
     index_file = WEB_DIST / "index.html"
     if index_file.exists():
