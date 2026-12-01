@@ -11,6 +11,14 @@
   </p>
 </div>
 
+<p align="center">
+  <img src="docs/assets/explore.png" alt="Subcarrier Explore — Multi-series broadcast attention and Net Stance comparison" width="100%" />
+</p>
+
+| **Home — Live Broadcast Entry & Audio-Verified Signals** | **Watches — Standing-Query Monitors & 24h Sparklines** |
+| :---: | :---: |
+| <img src="docs/assets/home.png" alt="Subcarrier Home interface" width="100%" /> | <img src="docs/assets/watches.png" alt="Subcarrier Watches interface" width="100%" /> |
+
 ---
 
 ## Overview
