@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .routes import AppRuntime
 
 MCP_SERVER_INSTRUCTIONS = """
-TV Garden Broadcast Intelligence Server (MCP v2 Streamable HTTP + MCP Apps).
+Subcarrier Broadcast Intelligence Server (MCP v2 Streamable HTTP + MCP Apps).
 Provides three layers of live television intelligence and research-grade statistical exports:
 1. Explore & Econometric Trends: `compare_broadcast_trends` (0-100 Google-Trends index, denominator-controlled airtime %, Net Stance Score) and `get_research_export_links` (Apache Parquet, Tidy CSV, NDJSON, Python/R loaders).
 2. Independent Watch Sub-Agents: `list_watches`, `get_watch_dossier`, `create_watch`, `toggle_watch` (per-Watch ON/OFF with demand-driven stream activation), and `bind_watch_bucket`.
@@ -43,7 +43,7 @@ MCP_APP_TRENDS_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>TV Garden Signal Explorer</title>
+<title>Subcarrier Signal Explorer</title>
 <style>
   body { margin: 0; padding: 16px; background: #0d0d10; color: #f4f4f5; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
   .card { border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; padding: 16px; background: #141419; }
@@ -56,7 +56,7 @@ MCP_APP_TRENDS_HTML = """<!doctype html>
 </head>
 <body>
   <div class="card">
-    <div class="title">TV Garden Live Signal Comparison</div>
+    <div class="title">Subcarrier Live Signal Comparison</div>
     <div class="sub" id="subtitle">Waiting for tool result…</div>
     <div class="pills" id="legend"></div>
     <svg id="chart" viewBox="0 0 600 180" style="width:100%;height:180px;overflow:visible"></svg>
@@ -104,14 +104,14 @@ MCP_APP_TRENDS_HTML = """<!doctype html>
 
 def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
     mcp = FastMCP(
-        name="TV Garden Broadcast Intelligence",
+        name="Subcarrier Broadcast Intelligence",
         instructions=MCP_SERVER_INSTRUCTIONS,
     )
 
     @mcp.tool(
         name="get_broadcast_pulse",
         description=(
-            "Return live TV Garden system status: whether stream ingestion is running, active channel count, "
+            "Return live Subcarrier system status: whether stream ingestion is running, active channel count, "
             "active Channel Bucket, unacknowledged regime-shift alerts, and 'Spotted on Air' topics."
         ),
     )
@@ -155,7 +155,7 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
             "Returns synchronized time-series buckets (`index_0_100` & denominator-controlled `airtime_share_pct`), "
             "survey-style `net_stance_score` [-100..+100], outlet breakdown, and rising angles with first-mover lag."
         ),
-        meta={"ui": {"resourceUri": "ui://tvgarden/trends-chart"}},
+        meta={"ui": {"resourceUri": "ui://subcarrier/trends-chart"}},
     )
     async def compare_broadcast_trends(
         queries: list[str],
@@ -473,7 +473,7 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
 
     @mcp.tool(
         name="ask_chief_analyst",
-        description="Send a natural-language analytical question or multi-step broadcast directive to TV Garden's Chief Analyst.",
+        description="Send a natural-language analytical question or multi-step broadcast directive to Subcarrier's Chief Analyst.",
     )
     async def ask_chief_analyst(question: str, session_id: str = "mcp") -> dict[str, Any]:
         rt = get_runtime()
@@ -483,15 +483,15 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
             "tool_events": res.get("tool_events", []),
         }
 
-    @mcp.resource("tvgarden://status")
+    @mcp.resource("subcarrier://status")
     async def resource_status() -> dict[str, Any]:
         return await get_broadcast_pulse()
 
-    @mcp.resource("tvgarden://watches")
+    @mcp.resource("subcarrier://watches")
     async def resource_watches() -> dict[str, Any]:
         return await list_watches(status="all")
 
-    @mcp.resource("tvgarden://watches/{mission_id}/brief")
+    @mcp.resource("subcarrier://watches/{mission_id}/brief")
     async def resource_watch_brief(mission_id: str) -> str:
         rt = get_runtime()
         exported = await rt.mission_engine.export_dossier_markdown(mission_id)
@@ -499,7 +499,7 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
             return f"# Watch `{mission_id}` not found"
         return exported[1]
 
-    @mcp.resource("tvgarden://baskets")
+    @mcp.resource("subcarrier://baskets")
     async def resource_baskets() -> dict[str, Any]:
         def _sync() -> dict[str, Any]:
             session = get_session(get_engine())
@@ -510,13 +510,13 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
 
         return await run_db(_sync)
 
-    @mcp.resource("ui://tvgarden/trends-chart", mime_type="text/html")
+    @mcp.resource("ui://subcarrier/trends-chart", mime_type="text/html")
     def resource_mcp_app_trends_chart() -> str:
         return MCP_APP_TRENDS_HTML
 
     @mcp.prompt(
         name="executive_airwaves_brief",
-        description="Generate a concise executive briefing across all active TV Garden Watches and recent broadcasts.",
+        description="Generate a concise executive briefing across all active Subcarrier Watches and recent broadcasts.",
     )
     def prompt_executive_brief() -> str:
         return (
@@ -559,11 +559,11 @@ MCP_EXPOSED_CAPABILITIES: dict[str, Any] = {
         {"name": "ask_chief_analyst", "summary": "Delegate multi-step broadcast synthesis to Chief Analyst"},
     ],
     "resources": [
-        "tvgarden://status",
-        "tvgarden://watches",
-        "tvgarden://watches/{mission_id}/brief",
-        "tvgarden://baskets",
-        "ui://tvgarden/trends-chart",
+        "subcarrier://status",
+        "subcarrier://watches",
+        "subcarrier://watches/{mission_id}/brief",
+        "subcarrier://baskets",
+        "ui://subcarrier/trends-chart",
     ],
     "prompts": [
         "executive_airwaves_brief",

@@ -515,7 +515,7 @@ async def dispatch_outbound_alert_webhook(
     Posts a regime-shift alert to `settings.alert_webhook_url` if configured.
     Auto-detects Discord (`discord.com/api/webhooks`), Slack (`hooks.slack.com`),
     or dispatches a standards-compliant CloudEvents v1.0 (`application/cloudevents+json`)
-    envelope with optional HMAC-SHA256 signing (`X-TVGarden-Signature-256`).
+    envelope with optional HMAC-SHA256 signing (`X-Subcarrier-Signature-256`).
     """
     import hashlib
     import hmac
@@ -526,7 +526,7 @@ async def dispatch_outbound_alert_webhook(
     if not url:
         return False
 
-    headline = alert_dict.get("headline", "TV Garden Signal Movement Alert")
+    headline = alert_dict.get("headline", "Subcarrier Signal Movement Alert")
     detail = alert_dict.get("detail", "")
     regime = str(alert_dict.get("regime_state", "steady")).upper()
     sev = str(alert_dict.get("severity", "high")).upper()
@@ -547,8 +547,8 @@ async def dispatch_outbound_alert_webhook(
         payload = {
             "specversion": "1.0",
             "id": f"evt-{alert_dict.get('id') or uuid.uuid4().hex[:12]}",
-            "source": f"urn:tvgarden:watch:{mission_id}",
-            "type": f"io.tvgarden.signal.{str(alert_dict.get('alert_type') or 'regime_shift')}",
+            "source": f"urn:subcarrier:watch:{mission_id}",
+            "type": f"io.subcarrier.signal.{str(alert_dict.get('alert_type') or 'regime_shift')}",
             "time": alert_dict.get("created_at") or datetime.now(timezone.utc).isoformat(),
             "datacontenttype": "application/json",
             "subject": str(mission_id),
@@ -563,7 +563,7 @@ async def dispatch_outbound_alert_webhook(
         if secret.strip():
             raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             digest = hmac.new(secret.strip().encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
-            headers["X-TVGarden-Signature-256"] = f"sha256={digest}"
+            headers["X-Subcarrier-Signature-256"] = f"sha256={digest}"
             resp = await http.post(url, content=raw_bytes, headers=headers)
         else:
             resp = await http.post(url, json=payload, headers=headers)

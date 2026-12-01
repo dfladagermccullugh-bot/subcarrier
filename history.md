@@ -1,4 +1,4 @@
-# TV Garden — Development History
+# Subcarrier — Development History
 
 ## Phase 1: Logo Detection (Abandoned)
 
@@ -106,9 +106,9 @@ Redesigned the frontend and analytical/interoperability stack around **visual cl
 - **`GET /api/exports/codebook`:** DDI-lite JSON variable schema + 1-line **Python (`polars` / `pandas` / `duckdb`)** and **R (`arrow` / `tidyverse`)** loaders.
 
 ### 3. Modern 2026 Agent & Event Protocols (`src/api/mcp_server.py`, `src/api/protocols.py`)
-- **MCP v2 Streamable HTTP + MCP Apps:** Mounted at `/mcp/` (`FastMCP 4.2.6`, `stateless_http=True`) + stdio (`python mcp_stdio.py`), exposing 12 tools, `tvgarden://` resources, and the interactive `ui://tvgarden/trends-chart` MCP App view.
+- **MCP v2 Streamable HTTP + MCP Apps:** Mounted at `/mcp/` (`FastMCP 4.2.6`, `stateless_http=True`) + stdio (`python mcp_stdio.py`), exposing 12 tools, `subcarrier://` resources, and the interactive `ui://subcarrier/trends-chart` MCP App view.
 - **A2A v1.0 GA:** Discovery card at `/.well-known/agent.json` and JSON-RPC task endpoint at `POST /a2a`.
-- **Resumable SSE & CloudEvents v1.0:** `GET /api/events/stream` with `Last-Event-ID` cursor replay + outbound `application/cloudevents+json` webhooks signed with `HMAC-SHA256` (`X-TVGarden-Signature-256`).
+- **Resumable SSE & CloudEvents v1.0:** `GET /api/events/stream` with `Last-Event-ID` cursor replay + outbound `application/cloudevents+json` webhooks signed with `HMAC-SHA256` (`X-Subcarrier-Signature-256`).
 - **Agent Harness Hardening (`chief.py`):** Automatic session context compaction and finite `30s` per-tool execution budgets.
 
 ### Quick Commands for Next Session

@@ -576,7 +576,7 @@ export function TechnicalInspector({
           <div className="space-y-1">
             <div className="text-xs font-semibold text-white">Model Context Protocol (MCP)</div>
             <p className="text-[11px] leading-relaxed text-zinc-400">
-              Plug TV Garden’s live Watches, transcripts, and Stream Baskets directly into Claude Desktop, Cursor, OpenCode, or custom agents.
+              Plug Subcarrier’s live Watches, transcripts, and Stream Baskets directly into Claude Desktop, Cursor, OpenCode, or custom agents.
             </p>
           </div>
 

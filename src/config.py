@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 CLIPS_DIR = DATA_DIR / "clips"
-DB_PATH = DATA_DIR / "tv_garden.db"
+_LEGACY_DB_PATH = DATA_DIR / "tv_garden.db"
+DB_PATH = _LEGACY_DB_PATH if _LEGACY_DB_PATH.exists() else DATA_DIR / "subcarrier.db"
 NEWS_CATALOG_PATH = DATA_DIR / "news_category.json"
 ALL_STREAMS_CATALOG_PATH = ROOT_DIR / "famelack_all_tv_streams.json"
 TAXONOMY_PATH = DATA_DIR / "iptv_org_taxonomy.json"

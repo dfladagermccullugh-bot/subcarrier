@@ -104,7 +104,7 @@ def serialize_panel_export(
         return (
             buf.getvalue(),
             "application/vnd.apache.parquet",
-            f"tv_garden_panel_{stamp}.parquet",
+            f"subcarrier_panel_{stamp}.parquet",
         )
 
     if fmt_clean in {"ndjson", "jsonl"}:
@@ -112,7 +112,7 @@ def serialize_panel_export(
         return (
             lines.encode("utf-8"),
             "application/x-ndjson; charset=utf-8",
-            f"tv_garden_panel_{stamp}.ndjson",
+            f"subcarrier_panel_{stamp}.ndjson",
         )
 
     fieldnames = [
@@ -141,7 +141,7 @@ def serialize_panel_export(
     return (
         sbuf.getvalue().encode("utf-8"),
         "text/csv; charset=utf-8",
-        f"tv_garden_panel_{stamp}.csv",
+        f"subcarrier_panel_{stamp}.csv",
     )
 
 
@@ -245,7 +245,7 @@ def serialize_utterances_export(
         return (
             buf.getvalue(),
             "application/vnd.apache.parquet",
-            f"tv_garden_utterances_{stamp}.parquet",
+            f"subcarrier_utterances_{stamp}.parquet",
         )
 
     if fmt_clean in {"ndjson", "jsonl"}:
@@ -253,7 +253,7 @@ def serialize_utterances_export(
         return (
             lines.encode("utf-8"),
             "application/x-ndjson; charset=utf-8",
-            f"tv_garden_utterances_{stamp}.ndjson",
+            f"subcarrier_utterances_{stamp}.ndjson",
         )
 
     fieldnames = [
@@ -290,7 +290,7 @@ def serialize_utterances_export(
     return (
         sbuf.getvalue().encode("utf-8"),
         "text/csv; charset=utf-8",
-        f"tv_garden_utterances_{stamp}.csv",
+        f"subcarrier_utterances_{stamp}.csv",
     )
 
 
@@ -300,7 +300,7 @@ def build_codebook_payload(base_url: str, sample_query: str = "") -> dict[str, A
     utterances_parquet_url = f"{base_url.rstrip('/')}/api/exports/utterances?format=parquet&hours_back=168"
 
     return {
-        "standard": "TV Garden Broadcast Intelligence Research Codebook v2.1 (DDI-Lite / Tidy Panel)",
+        "standard": "Subcarrier Broadcast Intelligence Research Codebook v2.1 (DDI-Lite / Tidy Panel)",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "methodology": {
             "unit_of_ingestion": "Voice-Activity-Detected (Silero VAD) live television speech chunks (~8-16s, 1.5s seam overlap).",

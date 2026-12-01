@@ -1959,7 +1959,7 @@ def test_editable_mission_harness_and_mcp_server(tmp_path: Path, monkeypatch):
             },
         )
         assert r_mcp_http.status_code == 200
-        assert "TV Garden Broadcast Intelligence" in r_mcp_http.text
+        assert "Subcarrier Broadcast Intelligence" in r_mcp_http.text
 
     # 4. Verify full FastMCP tool, resource, and prompt invocation
     async def _verify_mcp_client() -> None:
@@ -1978,7 +1978,7 @@ def test_editable_mission_harness_and_mcp_server(tmp_path: Path, monkeypatch):
             }.issubset(tool_names)
 
             resources = await mcp_client.list_resources()
-            assert any("tvgarden://status" in str(r.uri) for r in resources)
+            assert any("subcarrier://status" in str(r.uri) for r in resources)
 
             prompts = await mcp_client.list_prompts()
             assert {p.name for p in prompts} >= {
@@ -1994,10 +1994,10 @@ def test_editable_mission_harness_and_mcp_server(tmp_path: Path, monkeypatch):
             assert dossier_res.data["id"] == watch_id
             assert "coverage" in dossier_res.data
 
-            brief_resource = await mcp_client.read_resource(f"tvgarden://watches/{watch_id}/brief")
+            brief_resource = await mcp_client.read_resource(f"subcarrier://watches/{watch_id}/brief")
             assert len(brief_resource) >= 1
 
-            chart_ui = await mcp_client.read_resource("ui://tvgarden/trends-chart")
+            chart_ui = await mcp_client.read_resource("ui://subcarrier/trends-chart")
             assert len(chart_ui) >= 1
 
     asyncio.run(_verify_mcp_client())
@@ -2222,9 +2222,9 @@ def test_trends_explore_parquet_exports_per_watch_toggles_and_modern_protocols(
         assert ok is True
         sent_headers = fake_client.post.call_args.kwargs["headers"]
         assert sent_headers["Content-Type"] == "application/cloudevents+json"
-        assert sent_headers["X-TVGarden-Signature-256"].startswith("sha256=")
+        assert sent_headers["X-Subcarrier-Signature-256"].startswith("sha256=")
         sent_body = json.loads(fake_client.post.call_args.kwargs["content"].decode("utf-8"))
         assert sent_body["specversion"] == "1.0"
-        assert sent_body["type"] == "io.tvgarden.signal.regime_breakout"
+        assert sent_body["type"] == "io.subcarrier.signal.regime_breakout"
 
     asyncio.run(_verify_cloudevents_hmac())

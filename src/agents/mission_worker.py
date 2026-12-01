@@ -1334,7 +1334,7 @@ class MissionEngine:
             movement = compute_mission_baseline_movement(session, m)
 
             lines: list[str] = [
-                f"# TV Garden Intelligence Dossier: {m.title}",
+                f"# Subcarrier Intelligence Dossier: {m.title}",
                 "",
                 f"- **Mission ID:** `{m.id}`",
                 f"- **Status:** `{m.status.upper()}`",

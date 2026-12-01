@@ -3,7 +3,7 @@ Concurrent HLS Stream Pool Validator.
 
 Probes candidate TV channels via isolated FFmpeg subprocesses + Silero VAD,
 measures time-to-first-audio and speech ratio, and activates the fastest,
-cleanest streams in `data/tv_garden.db` (without burning paid STT credits unless `--verify-asr` is passed).
+cleanest streams in `data/subcarrier.db` (without burning paid STT credits unless `--verify-asr` is passed).
 
 Usage:
   python scripts/validate_channels.py --lang eng --target 30

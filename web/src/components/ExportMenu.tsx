@@ -96,7 +96,7 @@ export function ExportMenu({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "tv_garden_codebook.json";
+    a.download = "subcarrier_codebook.json";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

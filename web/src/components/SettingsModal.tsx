@@ -425,7 +425,7 @@ export function SettingsModal({
             {/* TAB 3: MODEL CONTEXT PROTOCOL (MCP) CONNECTION */}
             <Tabs.Panel value="mcp" className="space-y-4 outline-none">
               <p className="text-xs leading-relaxed text-zinc-400">
-                TV Garden runs a built-in <strong className="text-zinc-200">MCP Server</strong> at{" "}
+                Subcarrier runs a built-in <strong className="text-zinc-200">MCP Server</strong> at{" "}
                 <code className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-emerald-300">
                   {mcpInfo?.http_url || "http://localhost:8000/mcp/"}
                 </code>{" "}

@@ -25,7 +25,7 @@ def build_a2a_agent_card(base_url: str) -> dict[str, Any]:
     root = base_url.rstrip("/")
     return {
         "protocolVersion": "1.0",
-        "name": "TV Garden Broadcast Intelligence Agent",
+        "name": "Subcarrier Broadcast Intelligence Agent",
         "description": (
             "Real-time global television intelligence, cross-lingual transcript search, "
             "standing-query Watch sub-agents, Google-Trends-style signal comparison, "
@@ -34,7 +34,7 @@ def build_a2a_agent_card(base_url: str) -> dict[str, Any]:
         "url": f"{root}/a2a",
         "version": "2.1.0",
         "provider": {
-            "organization": "TV Garden",
+            "organization": "Subcarrier",
             "url": root,
         },
         "capabilities": {
@@ -254,7 +254,7 @@ async def stream_resumable_sse(
     yield _sse_frame(
         "ready",
         {
-            "protocol": "tvgarden.sse.v1",
+            "protocol": "subcarrier.sse.v1",
             "watch_filter": watch_id,
             "replayed_count": len(backlog),
             "ts": datetime.now(timezone.utc).isoformat(),

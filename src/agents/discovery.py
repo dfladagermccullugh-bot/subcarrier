@@ -83,7 +83,7 @@ def compute_mission_coverage(
 
     if len(active_channels) == 0:
         summary = "No TV channels armed yet"
-        gap_hint = "Select a channel basket so TV Garden knows which broadcasts to listen to."
+        gap_hint = "Select a channel basket so Subcarrier knows which broadcasts to listen to."
         gap_action = {"type": "open_streams", "label": "Choose Channels"}
     elif len(matched) == 0:
         summary = f"0 of {len(active_channels)} active channels match this Watch's filters"

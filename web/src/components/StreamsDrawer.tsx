@@ -498,7 +498,7 @@ export function StreamsDrawer({
                     Active Channels ({activeChannels.length})
                   </h3>
                   <p className="text-xs text-zinc-500">
-                    Stations TV Garden listens to when Live Listening is turned on
+                    Stations Subcarrier listens to when Live Listening is turned on
                   </p>
                 </div>
 

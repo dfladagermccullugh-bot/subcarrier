@@ -4,7 +4,6 @@ import {
   Layers,
   Pause,
   Play,
-  Radio,
   Search,
   Settings,
   SlidersHorizontal,
@@ -511,10 +510,23 @@ export function App() {
             onClick={() => setRouteTab("home")}
             className="flex items-center gap-2.5 text-left"
           >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
-              <Radio className="h-4 w-4" />
-            </div>
-            <span className="text-[15px] font-semibold tracking-tight text-white">TV Garden</span>
+            <svg
+              viewBox="0 0 64 64"
+              aria-hidden="true"
+              className="h-7 w-7 shrink-0 rounded-lg"
+              fill="none"
+            >
+              <rect x="2" y="2" width="60" height="60" rx="14" fill="#14141a" stroke="#27272a" strokeWidth="2" />
+              <path d="M9.5 20 C12 16, 14.5 24, 17 20 C19.5 16, 21 22, 23 20" stroke="#71717a" strokeOpacity="0.65" strokeWidth="2.2" strokeLinecap="round" />
+              <path d="M8.5 32 C11.5 26.5, 14.5 37.5, 17.5 32 C19.5 28.5, 21.5 34, 23 32" stroke="#a1a1aa" strokeOpacity="0.85" strokeWidth="2.2" strokeLinecap="round" />
+              <path d="M9.5 44 C12 48, 14.5 40, 17 44 C19.5 48, 21 42, 23 44" stroke="#71717a" strokeOpacity="0.65" strokeWidth="2.2" strokeLinecap="round" />
+              <line x1="26.5" y1="14" x2="26.5" y2="50" stroke="#52525b" strokeWidth="2.5" strokeLinecap="round" />
+              <line x1="31.5" y1="18" x2="31.5" y2="46" stroke="#10b981" strokeOpacity="0.55" strokeWidth="2.5" strokeLinecap="round" />
+              <line x1="36.5" y1="20" x2="36.5" y2="26.5" stroke="#10b981" strokeOpacity="0.95" strokeWidth="2.6" strokeLinecap="round" />
+              <line x1="36.5" y1="37.5" x2="36.5" y2="44" stroke="#10b981" strokeOpacity="0.95" strokeWidth="2.6" strokeLinecap="round" />
+              <path d="M35.5 32 L39.5 32 L43 19 L47 45 L50.5 27.5 L53 32 L55.5 32" stroke="#34d399" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span className="text-[15px] font-semibold tracking-tight text-white">Subcarrier</span>
           </button>
 
           <nav className="flex h-14 items-center gap-1">

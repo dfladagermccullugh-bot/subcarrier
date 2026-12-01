@@ -185,7 +185,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="TV Garden — Global Broadcast Intelligence",
+    title="Subcarrier — Global Broadcast Intelligence",
     version="2.0.0",
     lifespan=lifespan,
 )
@@ -1265,14 +1265,14 @@ def get_mcp_info_endpoint() -> dict[str, Any]:
         "client_configs": {
             "streamable_http": {
                 "mcpServers": {
-                    "tv-garden": {
+                    "subcarrier": {
                         "url": http_url,
                     }
                 }
             },
             "stdio": {
                 "mcpServers": {
-                    "tv-garden": {
+                    "subcarrier": {
                         "command": "python",
                         "args": [stdio_script],
                     }
@@ -1463,10 +1463,12 @@ def serve_spa_fallback(full_path: str):
         ("api/", "clips/", "ws/", "mcp/", ".well-known/")
     ):
         raise HTTPException(status_code=404, detail="Not found")
+    if full_path == "favicon.svg" and (WEB_DIST / "favicon.svg").exists():
+        return FileResponse(str(WEB_DIST / "favicon.svg"), media_type="image/svg+xml")
     index_file = WEB_DIST / "index.html"
     if index_file.exists():
         return FileResponse(str(index_file))
     return {
-        "name": "TV Garden v2 API",
+        "name": "Subcarrier API",
         "ui_hint": "Frontend not built yet. Run `cd web && npm run dev` for dev UI or `npm run build` to serve from FastAPI.",
     }
