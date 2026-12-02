@@ -3,11 +3,13 @@
   <h1>Subcarrier</h1>
   <p><strong>Real-time multilingual broadcast intelligence, standing-query signal detection, and econometric panel exports across 6,300+ live global TV streams.</strong></p>
   <p>
+    <a href="https://github.com/dfladagermccullugh-bot/subcarrier/actions/workflows/ci.yml"><img src="https://github.com/dfladagermccullugh-bot/subcarrier/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Python-3.11%2B-18181b?style=flat-square&logo=python&logoColor=34d399" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/FastAPI-Async-18181b?style=flat-square&logo=fastapi&logoColor=34d399" alt="FastAPI" />
     <img src="https://img.shields.io/badge/React_19-TypeScript-18181b?style=flat-square&logo=react&logoColor=34d399" alt="React 19 + TypeScript" />
     <img src="https://img.shields.io/badge/Exports-Parquet_%7C_CSV_%7C_NDJSON-18181b?style=flat-square&logo=apacheparquet&logoColor=34d399" alt="Parquet, CSV, NDJSON" />
     <img src="https://img.shields.io/badge/Protocols-MCP_v2_%7C_A2A_v1.0-18181b?style=flat-square" alt="MCP v2 and A2A v1.0" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="MIT License" /></a>
   </p>
 </div>
 
@@ -25,7 +27,7 @@
 
 **Subcarrier** ingests live international television streams, transcribes and translates spoken broadcast audio into English in real time, and evaluates standing-query **Watches** to surface narrative shifts, cross-network framing splits, and audio-verified on-air quotes.
 
-Rather than running an LLM over every raw transcript chunk, Subcarrier uses a multi-stage retrieval and verification pipeline that filters noisy broadcast streams in under 10 ms, grounds extracted quotes deterministically against captured audio, and normalizes attention metrics against active stream denominators for statistical analysis.
+Rather than running an LLM over every raw transcript chunk, Subcarrier uses a multi-stage retrieval and verification pipeline that screens incoming broadcast segments in **~0.08 ms/pulse**, grounds extracted quotes deterministically against the focus audio clip, and normalizes attention metrics against active stream denominators for statistical analysis.
 
 ---
 
@@ -34,8 +36,8 @@ Rather than running an LLM over every raw transcript chunk, Subcarrier uses a mu
 ```text
 Live HLS Streams (6,300+ global channels · reusable Channel Buckets)
   │
-  ├─ 1. Ingestion & VAD (src/ingestion/)
-  │     Isolated FFmpeg subprocesses -> 16 kHz PCM -> Silero ONNX VAD
+  ├─ 1. Ingestion & Incremental VAD (src/ingestion/)
+  │     Isolated FFmpeg subprocesses -> 16 kHz s16le PCM -> Incremental Silero ONNX VAD
   │     (8–16s speech windows, 1.5s seam overlap, stall/silence auto-benching)
   │
   ├─ 2. Multi-Provider ASR & Translation (src/asr/)
@@ -43,26 +45,28 @@ Live HLS Streams (6,300+ global channels · reusable Channel Buckets)
   │     -> Deepgram Nova-3 -> OpenRouter Audio (+ optional local faster-whisper)
   │     -> Neural translation into English while preserving source-language text
   │
-  ├─ 3. Three-Gate Standing-Query Engine (src/agents/)
-  │     ├─ Gate 1 (<10 ms): SQLite FTS5 BM25 + 1024-d dense embedding union recall
-  │     ├─ Gate 1.5:        Optional fast candidate classifier (typesafe/jev-1.13)
-  │     ├─ Gate 2:          Batched strict-JSON LLM triage + verbatim quote grounding
-  │     └─ Gate 3:          Story-arc clustering (first-mover lag) + 24h EWMA baseline
-  │                         regime detection (z-score, fold change, JS tone divergence)
+  ├─ 3. Three-Gate Standing-Query Engine (src/agents/, src/storage/)
+  │     ├─ Gate 1 (~0.08 ms): Coherent CatalogIndex + PulseHotCache proximity match
+  │     │                     + contiguous float32 BLAS exemplar cosine recall
+  │     ├─ Gate 1.5:          Optional fast candidate classifier (typesafe/jev-1.13)
+  │     ├─ Gate 2:            Batched strict-JSON LLM triage + focus-clip quote grounding
+  │     └─ Gate 3:            Story-arc clustering (first-mover lag) + 24h EWMA baseline
+  │                           regime detection (z-score, fold change, JS tone divergence)
   │
   └─ 4. Interfaces, Exports & Agent Protocols (web/, src/analytics/, src/api/)
-        ├─ Web UI:          Home · Watches · Google-Trends-style Explore · Inspector
-        ├─ Research Data:   Snappy Parquet, Tidy CSV, NDJSON + DDI-lite codebook
-        └─ Agent/Events:    MCP v2 (/mcp/ + stdio), A2A v1.0, resumable SSE, CloudEvents
+        ├─ Web UI:            Home · Watches · Google-Trends-style Explore · Inspector
+        ├─ Research Data:     Snappy Parquet, Tidy CSV, NDJSON + DDI-lite codebook
+        └─ Agent/Events:      MCP v2 (/mcp/ + stdio), A2A v1.0, resumable SSE, CloudEvents
 ```
 
 ---
 
 ## Engineering Highlights
 
-- **Subprocess Fault Isolation & Demand-Driven Stream Tuning:** Unreliable live HLS feeds run inside isolated FFmpeg worker subprocesses with stall and dead-air watchdogs. Stream workers reconcile dynamically against the union of Channel Buckets bound to `ON` Watches and idle automatically when all Watches are paused.
-- **Zero-Hallucination Verbatim Grounding:** Gate 1 hybrid lexical + dense vector recall prunes unrelated broadcast speech before LLM triage. Every Gate 2 hit must pass deterministic substring alignment (`src/agents/guardrails.py`) against the underlying transcript segment and links directly to its `.wav` broadcast clip.
-- **Denominator-Controlled Econometric Panels:** Time-bucketed aggregations track `segments_denominator_n` alongside matched hits so `airtime_share_pct`, peak-normalized `0–100` relative attention indices, bounded Net Stance (`[-100, +100]`), and `first_mover_lag_sec` remain invariant to stream pool size changes.
+- **Sub-Millisecond Firehose Screening:** Coherent in-memory `CatalogIndex`, `PulseHotCache` (`4,096` recent segments), and stacked `float32` BLAS exemplar matrices evaluate incoming pulses across all active Watches in `~0.08 ms/pulse` with zero redundant ORM hydrations.
+- **Subprocess Fault Isolation & Demand-Driven Stream Tuning:** Unreliable live HLS feeds run inside isolated FFmpeg worker subprocesses with stall and dead-air watchdogs. Stream workers reconcile dynamically against the union of Channel Buckets bound to `ON` Watches (across Web UI, MCP, and Chief Analyst commands) and idle automatically when all Watches are paused.
+- **Strict Verbatim & Audio-Aligned Grounding:** Every Gate 2 hit must pass deterministic substring or high-recall content-token alignment (`src/agents/guardrails.py`) anchored inside the focus clip (`pulse.text_en`), rejecting hallucinated or out-of-clip quotes and linking directly to a promoted `.wav` proof clip.
+- **Formally Verified Econometric Invariants:** Core scoring, regime classification, and denominator-controlled panel formulas (`src/core/invariants.py`) are proved via **Z3 SMT theorems** and **Hypothesis property + stateful machines**—guaranteeing `0 <= airtime_share_pct <= 100`, peak-normalized `0–100` indices, antisymmetric Net Stance (`[-100, +100]`), and lossless hourly rollups across retroactive rescans and tiered retention.
 - **Native Interoperability:** Exposes a stateless Streamable HTTP and stdio **MCP v2** server (12 tools, `subcarrier://` resources, and an interactive `ui://subcarrier/trends-chart` MCP App), an **A2A v1.0** discovery card and JSON-RPC task endpoint, `Last-Event-ID` resumable **SSE**, and `HMAC-SHA256` signed **CloudEvents v1.0** webhooks.
 
 ---
@@ -88,11 +92,11 @@ cp .env.example .env
 # 2. Build the frontend SPA (served directly by FastAPI)
 cd web && npm install && npm run build && cd ..
 
-# 3. Start the API, background workers, and web interface
+# 3. Start the dual-stack API, background workers, and web interface
 python run.py
 ```
 
-Open `http://localhost:8000` (API keys can also be configured at runtime from the **Settings** modal).
+Open `http://localhost:8000` (API keys and model presets can also be configured at runtime from the **Settings** modal).
 
 ---
 
@@ -114,26 +118,41 @@ Open `http://localhost:8000` (API keys can also be configured at runtime from th
 
 ```text
 subcarrier/
-├── run.py                  # Uvicorn entrypoint serving API + built SPA
+├── run.py                  # Dual-stack IPv4/IPv6 Uvicorn entrypoint serving API + built SPA
 ├── mcp_stdio.py            # Standalone stdio MCP server entrypoint
+├── data/
+│   ├── catalog_rules.json  # Declarative channel taxonomy, ISO-639 maps & built-in Bucket specs
+│   ├── iptv_org_taxonomy.json
+│   └── news_category.json
 ├── src/
-│   ├── ingestion/          # Isolated FFmpeg HLS readers & Silero ONNX VAD chunker
+│   ├── core/               # Async event bus & formally proved domain invariants
+│   ├── ingestion/          # Isolated FFmpeg HLS readers & incremental Silero ONNX VAD chunker
 │   ├── asr/                # Multi-provider cloud STT failover router & neural translator
 │   ├── agents/             # Chief orchestrator, 3-gate Watch engine, guardrails, EWMA baseline
 │   ├── analytics/          # Multi-series comparative trends & Parquet/CSV/NDJSON exporters
-│   ├── storage/            # SQLite WAL + FTS5 schema, 6,300+ stream catalog, tiered retention
+│   ├── storage/            # SQLite WAL + FTS5 schema, coherent CatalogIndex & PulseHotCache
 │   └── api/                # FastAPI routes, WebSockets, MCP v2, A2A v1.0, resumable SSE
 ├── web/                    # React 19, TypeScript, Tailwind v4, TanStack Query frontend
-├── scripts/                # Concurrent HLS stream pool validator
-└── tests/                  # Offline-safe unit & integration suite (24 tests)
+├── scripts/                # HLS stream pool validator & hot-path latency benchmark
+└── tests/                  # 45 offline tests: Z3 proofs, Hypothesis property/stateful & integration
 ```
 
 ---
 
-## Testing
+## Testing & Benchmarks
 
-All tests run offline against isolated temporary SQLite databases without spending external LLM or STT credits:
+All 45 tests—including **Z3 SMT proofs** (`tests/test_invariants_z3.py`), **Hypothesis property-based tests** (`tests/test_properties.py`), **stateful transition invariants** (`tests/test_stateful_invariants.py`), and **end-to-end platform integration tests** (`tests/test_platform.py`)—run offline against isolated temporary SQLite databases without spending external LLM or STT credits:
 
 ```bash
+# Run the full 45-test verification suite
 python -m pytest -q
+
+# Run hot-path latency benchmarks (Gate 1, search, Watch hydration, Explore, VAD)
+python scripts/bench_hotpaths.py
 ```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,152 @@
+{
+  "us_region_hints": {
+    "seattle": "US-WA",
+    "washington": "US-DC/WA",
+    "king 5": "US-WA",
+    "kiro": "US-WA",
+    "komo": "US-WA",
+    "spokane": "US-WA",
+    "tvw": "US-WA",
+    "portland": "US-OR",
+    "los angeles": "US-CA",
+    "sacramento": "US-CA",
+    "san francisco": "US-CA",
+    "bay area": "US-CA",
+    "san diego": "US-CA",
+    "miami": "US-FL",
+    "orlando": "US-FL",
+    "tampa": "US-FL",
+    "boston": "US-MA",
+    "new york": "US-NY",
+    "chicago": "US-IL",
+    "baltimore": "US-MD",
+    "dallas": "US-TX",
+    "houston": "US-TX",
+    "austin": "US-TX",
+    "atlanta": "US-GA",
+    "philadelphia": "US-PA",
+    "pittsburgh": "US-PA",
+    "minnesota": "US-MN",
+    "minneapolis": "US-MN",
+    "detroit": "US-MI",
+    "denver": "US-CO",
+    "colorado": "US-CO",
+    "phoenix": "US-AZ",
+    "arizona": "US-AZ"
+  },
+  "preferred_english_news_patterns": [
+    "top stories by newsy", "scripps news", "newsy", "free speech tv",
+    "al arabiya english", "sky news", "dw english", "france 24 english",
+    "trt world", "nhk world", "cna", "cbs news", "abc news", "nbc news",
+    "bloomberg", "yahoo finance", "cnbc", "euronews english",
+    "al jazeera english", "c-span", "un web tv", "arirang", "cgtn",
+    "rt india", "wion", "ndtv 24x7", "india today", "africanews english",
+    "channels television", "gb news", "i24news english", "citynews", "today all day"
+  ],
+  "mislabeled_eng_exclusions": [
+    "dunya news", "cvr english", "mirror now", "dd mizoram", "abante",
+    "traillers", "trailers", "payvand", "hornbill", "indywood"
+  ],
+  "non_osint_categories": [
+    "shop", "music", "religious", "kids", "movies", "series", "sports",
+    "comedy", "animation", "relax", "xxx", "cooking", "lifestyle", "auto", "outdoor"
+  ],
+  "high_signal_categories": [
+    "news", "business", "legislative", "weather", "documentary", "public", "education", "science"
+  ],
+  "languages": [
+    ["eng", "en", "English", ["english"]],
+    ["ara", "ar", "Arabic", ["arabic"]],
+    ["spa", "es", "Spanish", ["spanish"]],
+    ["fra", "fr", "French", ["fre", "french"]],
+    ["rus", "ru", "Russian", ["russian"]],
+    ["zho", "zh", "Chinese", ["chi", "cmn", "yue", "chinese", "mandarin"]],
+    ["fas", "fa", "Farsi / Persian", ["per", "farsi", "persian"]],
+    ["deu", "de", "German", ["ger", "german"]],
+    ["por", "pt", "Portuguese", ["portuguese"]],
+    ["ita", "it", "Italian", ["italian"]],
+    ["jpn", "ja", "Japanese", ["japanese"]],
+    ["kor", "ko", "Korean", ["korean"]],
+    ["tur", "tr", "Turkish", ["turkish"]],
+    ["hin", "hi", "Hindi", ["hindi"]],
+    ["urd", "ur", "Urdu", ["urdu"]],
+    ["ukr", "uk", "Ukrainian", ["ukrainian"]],
+    ["heb", "he", "Hebrew", ["hebrew"]],
+    ["nld", "nl", "Dutch", ["dut", "dutch"]],
+    ["pol", "pl", "Polish", ["polish"]],
+    ["swe", "sv", "Swedish", []],
+    ["ind", "id", "Indonesian", []],
+    ["vie", "vi", "Vietnamese", []],
+    ["tha", "th", "Thai", []],
+    ["cat", "ca", "Catalan", []]
+  ],
+  "category_labels": {
+    "news": "News & Current Affairs",
+    "business": "Markets, Business & Finance",
+    "legislative": "Legislative, C-SPAN & Civic",
+    "weather": "Weather & Climate",
+    "documentary": "Documentary & Geopolitics",
+    "public": "Public Service Broadcast",
+    "education": "Education & University",
+    "science": "Science & Technology",
+    "general": "General / Local Broadcast",
+    "culture": "Culture & Society",
+    "entertainment": "Entertainment & Variety",
+    "sports": "Sports",
+    "music": "Music & Radio",
+    "movies": "Movies & Cinema",
+    "series": "Series & Drama",
+    "kids": "Kids & Family",
+    "religious": "Religious",
+    "shop": "Shopping & Infomercials",
+    "lifestyle": "Lifestyle, Food & Travel",
+    "custom": "Custom User Streams"
+  },
+  "category_keyword_rules": [
+    ["shop", ["qvc", "hsn", "home shopping", "teleshopping", "televenta", "ideal world", "juwelo", "shophq", "shop lc", "gems tv", "jtv", "shopping", "boutique tv"]],
+    ["business", ["bloomberg", "cnbc", "yahoo finance", "bfm business", "al arabiya business", "asharq business", "business", "finance", "finanzas", "wirtschaft", "market", "rbc", "cheddar"]],
+    ["legislative", ["c-span", "cspan", "parliament", "parlamento", "parlement", "bundestag", "congreso", "congresso", "senado", "knesset", "legislat", "city council", "county council", "un web tv", "cpac", "tvw", "gov tv"]],
+    ["weather", ["weather", "accuweather", "weathernation", "fox weather", "meteo", "météo", "wetter", "clima"]],
+    ["religious", ["ewtn", "daystar", "3abn", "tbn", "god tv", "gospel", "church", "catholic", "christian", "bible", "quran", "sunnah", "islam", "peace tv", "shalom", "hope channel", "aastha", "sanskar", "vatican", "iglesia", "católica"]],
+    ["sports", ["espn", "bein sport", "fox sports", "cbs sports", "sky sports", "eurosport", "sport", "sports", "deportes", "fútbol", "futbol", "golf channel", "tennis channel", "nba tv", "nfl", "mlb", "nhl", "motorsport", "racing"]],
+    ["music", ["mtv", "vh1", "vevo", "stingray", "trace urban", "music", "musica", "musique", "musik", "radio ", " fm", "hits tv", "k-pop", "deluxe music"]],
+    ["kids", ["nickelodeon", "nick jr", "cartoon network", "pbs kids", "disney", "boomerang", "cbeebies", "baby tv", "kids", "infantil", "gulli"]],
+    ["movies", ["movies", "movie", "cinema", "cine ", "film ", "films", "hallmark", "tcm"]],
+    ["documentary", ["documentary", "nat geo", "national geographic", "discovery", "history channel", "curiosity", "smithsonian", "docu"]],
+    ["news", ["news", "noticias", "akhbar", "إخبارية", "الجزيرة", "العربية", "الحدث", "euronews", "france 24", "dw ", "trt world", "nhk world", "al jazeera", "al arabiya", "al hadath", "al ghad", "cgtn", "wion", "ndtv", "india today", "africanews", "bfm tv", "bfmtv", "cnews", "lci", "tagesschau", "n-tv", "welt", "rainews", "tgcom24", "rtve 24h", "canal 24 horas", "milenio", "adn 40", "telesur", "mir 24", "izvestia", "free speech tv", "today all day", "i24news", "gb news", "talktv", "arirang", "cna", "info ", "infos", "haber", "nachrichten"]]
+  ],
+  "builtin_packs": {
+    "global_english": {
+      "id": "global_english",
+      "label": "Global English Flagship",
+      "description": "Top international & domestic English news desks (US, UK, EU, MENA, APAC, Africa).",
+      "languages": ["eng"],
+      "countries": [],
+      "categories": ["news", "business", "legislative"]
+    },
+    "multilingual_osint": {
+      "id": "multilingual_osint",
+      "label": "Multilingual Geopolitical Mix",
+      "description": "Balanced 6-language OSINT matrix (English, Arabic, Spanish, French, Russian, Chinese) for narrative-split analysis.",
+      "languages": ["eng", "ara", "spa", "fra", "rus", "zho"],
+      "countries": [],
+      "categories": ["news", "business", "legislative"]
+    },
+    "us_national_civic": {
+      "id": "us_national_civic",
+      "label": "US National & State Regional",
+      "description": "US national news wires plus regional local stations (US-WA, CA, NY, TX, FL, MA, CO, MD) for state policy & civic tracking.",
+      "languages": ["eng"],
+      "countries": ["US"],
+      "categories": ["news", "business", "legislative"]
+    },
+    "global_markets": {
+      "id": "global_markets",
+      "label": "Global Markets & Finance",
+      "description": "Financial networks (Bloomberg, CNBC, Yahoo Finance, BFM Business, Al Arabiya Business) + macro news desks.",
+      "languages": ["eng", "fra", "ara"],
+      "countries": [],
+      "categories": ["business", "news"]
+    }
+  }
+}

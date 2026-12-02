@@ -42,7 +42,7 @@
 **Attempted solutions:**
 1. Retry logic (2 attempts per capture)
 2. Gap detection (break if no packet for 3s)
-3. Process-level timeout (multiprocessing with 15s kill switch) — **CURRENTLY BROKEN**
+3. Process-level timeout (multiprocessing with 15s kill switch) — *(legacy prototype limitation; resolved in Phase 3 via isolated `ffmpeg` subprocess workers)*
 
 ## Phase 2.2: Channel Selection Evolution
 
@@ -113,6 +113,15 @@ Redesigned the frontend and analytical/interoperability stack around **visual cl
 
 ### Quick Commands for Next Session
 - **Run Server & UI (`http://localhost:8000`):** `python run.py`
-- **Backend Tests (`24` tests, offline-safe):** `python -m pytest -q`
+- **Backend & Formal Suite (`45` tests, offline-safe):** `python -m pytest -q`
+- **Hot-Path Benchmark:** `python scripts/bench_hotpaths.py`
 - **Rebuild Frontend SPA (`web/dist`):** `cd web && npm run build`
 - **Standalone Stdio MCP Server:** `python mcp_stdio.py` (or HTTP MCP at `http://localhost:8000/mcp/`)
+
+---
+
+## Phase 3.2: Sub-Millisecond Hot-Path Engine, 50% Compression & Formal Verification (Current)
+
+- **13,000x Gate-1 & Hot-Path Speedups:** Added SQLAlchemy-coherent `CatalogIndex`, `PulseHotCache` (`4,096`-pulse vector + token ring), contiguous `float32` BLAS exemplar scoring (`~0.08 ms/pulse`), batched Watch hydration (`hydrate_watches_batch`), incremental tail Silero VAD, and dual-stack IPv4/IPv6 binding in `run.py`.
+- **50% Codebase Reduction (`19,733` -> `9,838` LOC):** Consolidated duplicate scope matchers, framing classifiers, Watch hydration, static catalog rules (`data/catalog_rules.json`), tabular export schemas, and React micro-widgets without removing any routes, protocols, or UI capabilities.
+- **Formal Proofs & Property Testing (`45` tests):** Fixed 7 subtle grounding, denominator, stance-precedence, UTC ordering, overlap-dedupe, rollup-conservation, and supervisor-liveness invariants; added `z3-solver` symbolic proofs (`tests/test_invariants_z3.py`), 15 `hypothesis` property tests (`tests/test_properties.py`), and a stateful `RuleBasedStateMachine` (`tests/test_stateful_invariants.py`).

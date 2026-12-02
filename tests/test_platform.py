@@ -49,7 +49,6 @@ from src.storage.catalog import (
 from src.storage.models import (
     Channel,
     Mission,
-    PrefilterAudit,
     SignalCluster,
     SignalHit,
     TranscriptPulse,
@@ -358,11 +357,11 @@ def test_mission_3gate_pipeline_and_story_clustering(tmp_path: Path, monkeypatch
             session2 = get_session(get_engine(db_file))
             try:
                 hits = session2.query(SignalHit).filter(SignalHit.mission_id == m_id).all()
-                clusters = session2.query(SignalCluster).filter(SignalCluster.mission_id == m_id).all()
-                audits = session2.query(PrefilterAudit).filter(PrefilterAudit.mission_id == m_id).all()
+                clusters = session2.query(SignalCluster).filter(SignalHit.mission_id == m_id if False else SignalCluster.mission_id == m_id).all()
+                g1 = engine_worker.gate1_metrics(m_id)
                 updated_m = session2.get(Mission, m_id)
 
-                assert len(audits) == 3
+                assert g1["evaluated"] == 3 and g1["passed"] == 2
                 assert len(hits) == 2
                 # Both channels covering HB-1420 should merge into 1 deduplicated story cluster
                 assert len(clusters) == 1
@@ -1270,16 +1269,6 @@ def test_tiered_retention_rollup_before_prune_and_hit_protection(tmp_path: Path)
                 created_at=old_ts,
             )
         )
-        session.add(
-            PrefilterAudit(
-                pulse_id=p_old_ephemeral.id,
-                mission_id="msn-keep",
-                bm25_matched=False,
-                cosine_max=0.12,
-                passed=False,
-                created_at=now - timedelta(hours=16),
-            )
-        )
         session.commit()
         ephemeral_id = p_old_ephemeral.id
         protected_id = p_old_hit_protected.id
@@ -1292,7 +1281,7 @@ def test_tiered_retention_rollup_before_prune_and_hit_protection(tmp_path: Path)
         audit_retention_hours=12,
         pulse_retention_hours=24,
     )
-    assert res["pruned_audits"] == 1
+    assert res["pruned_audits"] == 0
     assert res["pruned_pulses"] == 1
 
     session2 = get_session(engine)

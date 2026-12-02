@@ -3,205 +3,69 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from fastmcp import FastMCP
+from sqlalchemy.orm import Session
 
-from ..agents.baseline import compute_mission_baseline_movement
-from ..agents.discovery import (
-    compute_global_discovery,
-    compute_mission_coverage,
-    compute_mission_suggestions,
-    compute_watch_surface_summary,
-)
+from ..agents.discovery import compute_global_discovery, hydrate_watches_batch
 from ..analytics.compare import explore_and_compare_signals_sync
 from ..analytics.exports import build_codebook_payload
-from ..storage.catalog import list_baskets, reconcile_watch_driven_channels
-from ..storage.models import (
-    Mission,
-    SignalAlert,
-    SignalCluster,
-    SignalHit,
-    StreamBasket,
-    TranscriptPulse,
-    get_engine,
-    get_session,
-    run_db,
-)
+from ..storage.catalog import list_baskets
+from ..storage.models import Mission, SignalAlert, StreamBasket, TranscriptPulse, db_call
 from ..storage.search import hybrid_search_pulses
 
 if TYPE_CHECKING:
     from .routes import AppRuntime
 
-MCP_SERVER_INSTRUCTIONS = """
-Subcarrier Broadcast Intelligence Server (MCP v2 Streamable HTTP + MCP Apps).
-Provides three layers of live television intelligence and research-grade statistical exports:
-1. Explore & Econometric Trends: `compare_broadcast_trends` (0-100 Google-Trends index, denominator-controlled airtime %, Net Stance Score) and `get_research_export_links` (Apache Parquet, Tidy CSV, NDJSON, Python/R loaders).
-2. Independent Watch Sub-Agents: `list_watches`, `get_watch_dossier`, `create_watch`, `toggle_watch` (per-Watch ON/OFF with demand-driven stream activation), and `bind_watch_bucket`.
-3. Ambient Broadcast Context: `search_live_tv`, `get_broadcast_pulse`, and `manage_channel_baskets`.
-""".strip()
+MCP_SERVER_INSTRUCTIONS = (
+    "Subcarrier Broadcast Intelligence Server (MCP v2 Streamable HTTP + MCP Apps). "
+    "Tools: `compare_broadcast_trends`, `get_research_export_links`, `list_watches`, `get_watch_dossier`, "
+    "`create_watch`, `toggle_watch`, `bind_watch_bucket`, `control_watch`, `search_live_tv`, "
+    "`manage_channel_baskets`, `get_broadcast_pulse`, `ask_chief_analyst`."
+)
 
-MCP_APP_TRENDS_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Subcarrier Signal Explorer</title>
-<style>
-  body { margin: 0; padding: 16px; background: #0d0d10; color: #f4f4f5; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
-  .card { border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; padding: 16px; background: #141419; }
-  .title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
-  .sub { color: #a1a1aa; font-size: 12px; margin-bottom: 12px; }
-  .pills { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: rgba(255,255,255,0.05); font-size: 12px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; }
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="title">Subcarrier Live Signal Comparison</div>
-    <div class="sub" id="subtitle">Waiting for tool result…</div>
-    <div class="pills" id="legend"></div>
-    <svg id="chart" viewBox="0 0 600 180" style="width:100%;height:180px;overflow:visible"></svg>
-  </div>
-  <script>
-    function render(data) {
-      if (!data || !data.series) return;
-      document.getElementById("subtitle").textContent =
-        "Window: past " + data.hours_back + "h · Denominator: " + (data.total_segments_denominator || 0) + " TV speech segments";
-      const legend = document.getElementById("legend");
-      legend.innerHTML = "";
-      const svg = document.getElementById("chart");
-      svg.innerHTML = "";
-      data.series.forEach((s) => {
-        const el = document.createElement("span");
-        el.className = "pill";
-        el.innerHTML = '<span class="dot" style="background:' + s.color + '"></span>' +
-          s.label + " · " + s.average_share_pct + "% (" + s.total_hits + " hits)";
-        legend.appendChild(el);
-        const pts = s.timeline || [];
-        if (!pts.length) return;
-        const d = pts.map((p, i) => {
-          const x = (i / Math.max(1, pts.length - 1)) * 580 + 10;
-          const y = 165 - (p.index_0_100 / 100) * 145;
-          return (i === 0 ? "M" : "L") + x.toFixed(1) + "," + y.toFixed(1);
-        }).join(" ");
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", d);
-        path.setAttribute("fill", "none");
-        path.setAttribute("stroke", s.color);
-        path.setAttribute("stroke-width", "2.4");
-        svg.appendChild(path);
-      });
-    }
-    window.addEventListener("message", (ev) => {
-      const msg = ev.data;
-      if (msg && msg.params && msg.params.toolResult) render(msg.params.toolResult);
-      else if (msg && msg.series) render(msg);
-    });
-  </script>
-</body>
-</html>
-"""
+MCP_APP_TRENDS_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Subcarrier Signal Explorer</title>
+<style>body{margin:0;padding:16px;background:#0d0d10;color:#f4f4f5;font:13px/1.5 -apple-system,sans-serif}.card{border:1px solid rgba(255,255,255,.09);border-radius:14px;padding:16px;background:#141419}.title{font-size:15px;font-weight:600;margin-bottom:4px}.sub{color:#a1a1aa;font-size:12px;margin-bottom:12px}.pills{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.05);font-size:12px}.dot{width:8px;height:8px;border-radius:50%}</style>
+</head><body><div class="card"><div class="title">Subcarrier Live Signal Comparison</div><div class="sub" id="subtitle">Waiting for tool result…</div><div class="pills" id="legend"></div><svg id="chart" viewBox="0 0 600 180" style="width:100%;height:180px;overflow:visible"></svg></div>
+<script>function render(d){if(!d||!d.series)return;document.getElementById("subtitle").textContent="Window: past "+d.hours_back+"h · Denominator: "+(d.total_segments_denominator||0)+" TV speech segments";const lg=document.getElementById("legend"),svg=document.getElementById("chart");lg.innerHTML="";svg.innerHTML="";d.series.forEach(s=>{const el=document.createElement("span");el.className="pill";el.innerHTML='<span class="dot" style="background:'+s.color+'"></span>'+s.label+" · "+s.average_share_pct+"% ("+s.total_hits+" hits)";lg.appendChild(el);const pts=s.timeline||[];if(!pts.length)return;const path=document.createElementNS("http://www.w3.org/2000/svg","path");path.setAttribute("d",pts.map((p,i)=>(i===0?"M":"L")+((i/Math.max(1,pts.length-1))*580+10).toFixed(1)+","+(165-(p.index_0_100/100)*145).toFixed(1)).join(" "));path.setAttribute("fill","none");path.setAttribute("stroke",s.color);path.setAttribute("stroke-width","2.4");svg.appendChild(path)})}window.addEventListener("message",ev=>{const m=ev.data;if(m&&m.params&&m.params.toolResult)render(m.params.toolResult);else if(m&&m.series)render(m)});</script></body></html>"""
 
 
 def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
-    mcp = FastMCP(
-        name="Subcarrier Broadcast Intelligence",
-        instructions=MCP_SERVER_INSTRUCTIONS,
-    )
+    mcp = FastMCP(name="Subcarrier Broadcast Intelligence", instructions=MCP_SERVER_INSTRUCTIONS)
 
-    @mcp.tool(
-        name="get_broadcast_pulse",
-        description=(
-            "Return live Subcarrier system status: whether stream ingestion is running, active channel count, "
-            "active Channel Bucket, unacknowledged regime-shift alerts, and 'Spotted on Air' topics."
-        ),
-    )
+    @mcp.tool(name="get_broadcast_pulse", description="Return live Subcarrier system status, active bucket, alerts, and 'Spotted on Air' topics.")
     async def get_broadcast_pulse() -> dict[str, Any]:
         rt = get_runtime()
 
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                sup = rt.supervisor.status_snapshot()
-                active_basket = (
-                    session.query(StreamBasket).filter(StreamBasket.is_active_basket.is_(True)).first()
-                )
-                alerts = (
-                    session.query(SignalAlert)
-                    .filter(SignalAlert.acknowledged.is_(False))
-                    .order_by(SignalAlert.created_at.desc())
-                    .limit(5)
-                    .all()
-                )
-                discovery = compute_global_discovery(session, ingestion_running=sup["running"])
-                return {
-                    "ingestion_running": sup["running"],
-                    "ambient_pinned": rt.ambient_pinned,
-                    "active_workers": sup["active_workers"],
-                    "active_bucket": active_basket.name if active_basket else None,
-                    "active_channels_count": discovery["active_channels_count"],
-                    "asr": sup["asr"],
-                    "unacknowledged_alerts": [a.to_dict() for a in alerts],
-                    "spotted_on_air": discovery["spotted_on_air"],
-                }
-            finally:
-                session.close()
+        def _q(s: Session) -> dict[str, Any]:
+            sup = rt.supervisor.status_snapshot()
+            ab = s.query(StreamBasket).filter(StreamBasket.is_active_basket.is_(True)).first()
+            alerts = s.query(SignalAlert).filter(SignalAlert.acknowledged.is_(False)).order_by(SignalAlert.created_at.desc()).limit(5).all()
+            disc = compute_global_discovery(s, ingestion_running=sup["running"])
+            return {
+                "ingestion_running": sup["running"], "ambient_pinned": rt.ambient_pinned,
+                "active_workers": sup["active_workers"], "active_bucket": ab.name if ab else None,
+                "active_channels_count": disc["active_channels_count"], "asr": sup["asr"],
+                "unacknowledged_alerts": [a.to_dict() for a in alerts], "spotted_on_air": disc["spotted_on_air"],
+            }
 
-        return await run_db(_sync)
+        return await db_call(_q)
 
     @mcp.tool(
         name="compare_broadcast_trends",
-        description=(
-            "Google-Trends-style multi-series comparison across 1-5 Watch IDs, Watch titles, or ad-hoc search terms. "
-            "Returns synchronized time-series buckets (`index_0_100` & denominator-controlled `airtime_share_pct`), "
-            "survey-style `net_stance_score` [-100..+100], outlet breakdown, and rising angles with first-mover lag."
-        ),
+        description="Google-Trends-style multi-series comparison across 1-5 Watch IDs, titles, or search terms.",
         meta={"ui": {"resourceUri": "ui://subcarrier/trends-chart"}},
     )
     async def compare_broadcast_trends(
-        queries: list[str],
-        hours_back: int = 24,
-        basket_id: Optional[str] = None,
-        countries: Optional[list[str]] = None,
-        languages: Optional[list[str]] = None,
+        queries: list[str], hours_back: int = 24, basket_id: Optional[str] = None,
+        countries: Optional[list[str]] = None, languages: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         rt = get_runtime()
-        q_vecs: dict[str, Optional[bytes]] = {}
-        for q in (queries or [])[:5]:
-            if q and not q.startswith("msn-"):
-                q_vecs[q] = await rt.embedder.embed_one(q, is_query=True)
+        q_vecs = {q: await rt.embedder.embed_one(q, is_query=True) for q in (queries or [])[:5] if q and not q.startswith("msn-")}
+        return await db_call(lambda s: explore_and_compare_signals_sync(s, queries, hours_back=hours_back, basket_id=basket_id, countries=countries, languages=languages, query_vectors=q_vecs))
 
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                return explore_and_compare_signals_sync(
-                    session,
-                    queries=queries,
-                    hours_back=hours_back,
-                    basket_id=basket_id,
-                    countries=countries,
-                    languages=languages,
-                    query_vectors=q_vecs,
-                )
-            finally:
-                session.close()
-
-        return await run_db(_sync)
-
-    @mcp.tool(
-        name="get_research_export_links",
-        description=(
-            "Return direct Apache Parquet, Tidy CSV, NDJSON, SSE stream URLs, DDI-lite codebook, "
-            "and 1-line Python (`polars`/`pandas`/`duckdb`) & R (`arrow`/`tidyverse`) loader snippets."
-        ),
-    )
-    async def get_research_export_links(
-        queries: Optional[list[str]] = None,
-        hours_back: int = 24,
-    ) -> dict[str, Any]:
-        rt = get_runtime()
-        base_url = f"http://localhost:{rt.settings.api_port}"
+    @mcp.tool(name="get_research_export_links", description="Return Parquet, CSV, NDJSON, SSE URLs, codebook, and Python/R loaders.")
+    async def get_research_export_links(queries: Optional[list[str]] = None, hours_back: int = 24) -> dict[str, Any]:
+        base_url = f"http://localhost:{get_runtime().settings.api_port}"
         q_str = ",".join(queries) if queries else ""
-        codebook = build_codebook_payload(base_url, sample_query=q_str)
         q_qs = f"&q={q_str}" if q_str else ""
         return {
             "panel_parquet_url": f"{base_url}/api/exports/panel?format=parquet&hours_back={hours_back}{q_qs}",
@@ -210,120 +74,45 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
             "utterances_csv_url": f"{base_url}/api/exports/utterances?format=csv&hours_back={hours_back}",
             "utterances_ndjson_url": f"{base_url}/api/exports/utterances?format=ndjson&hours_back={hours_back}",
             "sse_stream_url": f"{base_url}/api/events/stream",
-            "codebook": codebook,
+            "codebook": build_codebook_payload(base_url, sample_query=q_str),
         }
 
-    @mcp.tool(
-        name="list_watches",
-        description="List all Watches (both ON and OFF) with 1-sentence takeaway, Net Stance Score, assigned Bucket, and hit counts.",
-    )
+    @mcp.tool(name="list_watches", description="List Watches with 1-sentence takeaway, Net Stance Score, Bucket, and hit counts.")
     async def list_watches(status: str = "all") -> dict[str, Any]:
         rt = get_runtime()
 
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                q = session.query(Mission).order_by(Mission.updated_at.desc())
-                if status and status != "all":
-                    q = q.filter(Mission.status == status)
-                rows = q.limit(30).all()
-                items = []
-                for m in rows:
-                    clusters = (
-                        session.query(SignalCluster)
-                        .filter(SignalCluster.mission_id == m.id)
-                        .order_by(SignalCluster.velocity_score.desc())
-                        .limit(4)
-                        .all()
-                    )
-                    hits = (
-                        session.query(SignalHit)
-                        .filter(SignalHit.mission_id == m.id)
-                        .order_by(SignalHit.created_at.desc())
-                        .limit(5)
-                        .all()
-                    )
-                    base = compute_mission_baseline_movement(session, m)
-                    cov = compute_mission_coverage(session, m, ingestion_running=rt.supervisor.is_running)
-                    surf = compute_watch_surface_summary(m, base, clusters, hits)
-                    items.append(
-                        {
-                            "id": m.id,
-                            "title": m.title,
-                            "enabled": m.status == "active",
-                            "status": m.status,
-                            "bucket_id": cov["basket_id"],
-                            "bucket_name": cov["basket_name"],
-                            "regime_state": base["regime_state"],
-                            "share_1h_pct": base["share_1h_pct"],
-                            "fold_change": base["fold_change"],
-                            "net_stance_score": surf["net_stance_score"],
-                            "headline_takeaway": surf["headline_takeaway"],
-                            "hit_count": m.hit_count,
-                            "updated_at": m.updated_at.isoformat() if m.updated_at else None,
-                        }
-                    )
-                return {"count": len(items), "watches": items}
-            finally:
-                session.close()
+        def _lw(s: Session) -> dict[str, Any]:
+            q = s.query(Mission).order_by(Mission.updated_at.desc())
+            if status and status != "all":
+                q = q.filter(Mission.status == status)
+            items = [
+                {
+                    "id": h["id"], "title": h["title"], "enabled": h["status"] == "active", "status": h["status"],
+                    "bucket_id": h["coverage"]["basket_id"], "bucket_name": h["coverage"]["basket_name"],
+                    "regime_state": h["baseline"]["regime_state"], "share_1h_pct": h["baseline"]["share_1h_pct"],
+                    "fold_change": h["baseline"]["fold_change"], "net_stance_score": h["surface"]["net_stance_score"],
+                    "headline_takeaway": h["surface"]["headline_takeaway"], "hit_count": h["hit_count"], "updated_at": h["updated_at"],
+                }
+                for h in hydrate_watches_batch(s, q.limit(30).all(), rt.supervisor.is_running, cluster_limit=4, hit_limit=5)
+            ]
+            return {"count": len(items), "watches": items}
 
-        return await run_db(_sync)
+        return await db_call(_lw)
 
-    @mcp.tool(
-        name="get_watch_dossier",
-        description="Fetch complete dossier for a Watch (`mission_id`): 1-sentence takeaway, full Living Brief, 24h baseline math, story clusters, and verified quotes.",
-    )
+    @mcp.tool(name="get_watch_dossier", description="Fetch complete dossier for a Watch (`mission_id`).")
     async def get_watch_dossier(mission_id: str) -> dict[str, Any]:
         rt = get_runtime()
 
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                m = session.get(Mission, mission_id)
-                if not m:
-                    return {"error": f"Watch '{mission_id}' not found"}
-                clusters = (
-                    session.query(SignalCluster)
-                    .filter(SignalCluster.mission_id == mission_id)
-                    .order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc())
-                    .limit(12)
-                    .all()
-                )
-                hits = (
-                    session.query(SignalHit)
-                    .filter(SignalHit.mission_id == mission_id)
-                    .order_by(SignalHit.created_at.desc())
-                    .limit(25)
-                    .all()
-                )
-                base = compute_mission_baseline_movement(session, m)
-                cov = compute_mission_coverage(session, m, ingestion_running=rt.supervisor.is_running)
-                sug = compute_mission_suggestions(session, m, base, clusters, hits, cov)
-                surf = compute_watch_surface_summary(m, base, clusters, hits)
-                d = m.to_dict()
-                d["baseline"] = base
-                d["coverage"] = cov
-                d["surface"] = surf
-                d["suggestions"] = sug
-                d["clusters"] = [c.to_dict() for c in clusters]
-                d["recent_hits"] = [h.to_dict() for h in hits]
-                return d
-            finally:
-                session.close()
+        def _dos(s: Session) -> dict[str, Any]:
+            m = s.get(Mission, mission_id)
+            return hydrate_watches_batch(s, [m], rt.supervisor.is_running, cluster_limit=12, hit_limit=25)[0] if m else {"error": f"Watch '{mission_id}' not found"}
 
-        return await run_db(_sync)
+        return await db_call(_dos)
 
-    @mcp.tool(
-        name="create_watch",
-        description="Compile and launch a persistent Watch Sub-Agent over live TV broadcasts, optionally bound to a specific Channel Bucket (`basket_id`).",
-    )
+    @mcp.tool(name="create_watch", description="Compile and launch a persistent Watch Sub-Agent over live TV broadcasts.")
     async def create_watch(
-        objective_prompt: str,
-        title: Optional[str] = None,
-        basket_id: Optional[str] = None,
-        countries: Optional[list[str]] = None,
-        languages: Optional[list[str]] = None,
-        categories: Optional[list[str]] = None,
+        objective_prompt: str, title: Optional[str] = None, basket_id: Optional[str] = None,
+        countries: Optional[list[str]] = None, languages: Optional[list[str]] = None, categories: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         rt = get_runtime()
         scope: dict[str, Any] = {}
@@ -335,43 +124,21 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
             scope["languages"] = [l.strip().lower() for l in languages if l.strip()]
         if categories:
             scope["categories"] = [c.strip().lower() for c in categories if c.strip()]
-        created = await rt.mission_engine.compile_and_create_mission(
-            objective_prompt=objective_prompt,
-            title=title,
-            channel_scope=scope,
-        )
+        created = await rt.mission_engine.compile_and_create_mission(objective_prompt, title, scope)
         await rt.sync_streams_to_watches()
         return {"status": "created", "watch": created}
 
-    @mcp.tool(
-        name="toggle_watch",
-        description="Independently toggle a Watch ON (`enabled=True`) or OFF (`enabled=False`) with automatic demand-driven stream reconciliation.",
-    )
+    @mcp.tool(name="toggle_watch", description="Independently toggle a Watch ON (`enabled=True`) or OFF (`enabled=False`).")
     async def toggle_watch(mission_id: str, enabled: bool) -> dict[str, Any]:
         rt = get_runtime()
-        next_status = "active" if enabled else "paused"
-        updated = await rt.mission_engine.update_mission_harness(mission_id, status=next_status)
-        if updated is None:
-            return {"error": f"Watch '{mission_id}' not found"}
-        stream_state = await rt.sync_streams_to_watches()
-        return {"status": next_status, "watch": updated, "streams": stream_state}
+        nxt = "active" if enabled else "paused"
+        updated = await rt.mission_engine.update_mission_harness(mission_id, status=nxt)
+        return {"status": nxt, "watch": updated, "streams": await rt.sync_streams_to_watches()} if updated else {"error": f"Watch '{mission_id}' not found"}
 
-    @mcp.tool(
-        name="bind_watch_bucket",
-        description="Bind a specific Channel Bucket (`basket_id`, or `None` for global default) to an individual Watch (`mission_id`).",
-    )
+    @mcp.tool(name="bind_watch_bucket", description="Bind a Channel Bucket (`basket_id`, or `None` for default) to a Watch.")
     async def bind_watch_bucket(mission_id: str, basket_id: Optional[str] = None) -> dict[str, Any]:
         rt = get_runtime()
-
-        def _read_scope() -> Optional[dict[str, Any]]:
-            s = get_session(get_engine())
-            try:
-                m = s.get(Mission, mission_id)
-                return dict(m.channel_scope or {}) if m else None
-            finally:
-                s.close()
-
-        cur_scope = await run_db(_read_scope)
+        cur_scope = await db_call(lambda s: (lambda m: dict(m.channel_scope or {}) if m else None)(s.get(Mission, mission_id)))
         if cur_scope is None:
             return {"error": f"Watch '{mission_id}' not found"}
         if basket_id and basket_id.strip():
@@ -379,109 +146,48 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
         else:
             cur_scope.pop("basket_id", None)
         updated = await rt.mission_engine.update_mission_harness(mission_id, channel_scope=cur_scope)
-        stream_state = await rt.sync_streams_to_watches()
-        return {"status": "bound", "watch": updated, "streams": stream_state}
+        return {"status": "bound", "watch": updated, "streams": await rt.sync_streams_to_watches()}
 
-    @mcp.tool(
-        name="control_watch",
-        description="Pause, resume, archive, delete, or re-synthesize (`synthesize`) an existing Watch (`mission_id`).",
-    )
+    @mcp.tool(name="control_watch", description="Pause, resume, archive, delete, or `synthesize` an existing Watch.")
     async def control_watch(mission_id: str, action: str, rescan_minutes: int = 60) -> dict[str, Any]:
         rt = get_runtime()
         act = action.strip().lower()
         if act == "synthesize":
-            updated = await rt.mission_engine.synthesize_brief_now(mission_id, rescan_minutes=rescan_minutes)
-            if updated is None:
-                return {"error": f"Watch '{mission_id}' not found"}
-            return {"status": "synthesized", "watch": updated}
+            u = await rt.mission_engine.synthesize_brief_now(mission_id, rescan_minutes=rescan_minutes)
+            return {"status": "synthesized", "watch": u} if u else {"error": f"Watch '{mission_id}' not found"}
         res = await rt.chief._execute_tool("control_mission", {"mission_id": mission_id, "action": act})
         await rt.sync_streams_to_watches()
         return res
 
-    @mcp.tool(
-        name="search_live_tv",
-        description="Run hybrid semantic vector + proximity FTS5 BM25 search across captured live TV transcripts.",
-    )
-    async def search_live_tv(
-        query: str,
-        minutes_back: int = 240,
-        country: Optional[str] = None,
-        channel_id: Optional[str] = None,
-        limit: int = 15,
-    ) -> dict[str, Any]:
+    @mcp.tool(name="search_live_tv", description="Run hybrid semantic + FTS5 BM25 search across captured live TV transcripts.")
+    async def search_live_tv(query: str, minutes_back: int = 240, country: Optional[str] = None, channel_id: Optional[str] = None, limit: int = 15) -> dict[str, Any]:
         rt = get_runtime()
         q_clean = query.strip()
         q_vec = await rt.embedder.embed_one(q_clean, is_query=True) if q_clean else None
+        lim = max(1, min(50, limit))
 
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                if q_clean:
-                    items = hybrid_search_pulses(
-                        session,
-                        query_text=q_clean,
-                        query_vec_blob=q_vec,
-                        minutes_back=max(5, min(10080, minutes_back)),
-                        country=country,
-                        channel_id=channel_id,
-                        limit=max(1, min(50, limit)),
-                    )
-                    return {"count": len(items), "results": items}
-                rows = (
-                    session.query(TranscriptPulse)
-                    .order_by(TranscriptPulse.id.desc())
-                    .limit(max(1, min(50, limit)))
-                    .all()
-                )
-                return {"count": len(rows), "results": [r.to_dict() for r in rows]}
-            finally:
-                session.close()
+        def _srch(s: Session) -> dict[str, Any]:
+            if q_clean:
+                items = hybrid_search_pulses(s, q_clean, q_vec, max(5, min(10080, minutes_back)), country, channel_id, lim)
+                return {"count": len(items), "results": items}
+            rows = [r.to_dict() for r in s.query(TranscriptPulse).order_by(TranscriptPulse.id.desc()).limit(lim).all()]
+            return {"count": len(rows), "results": rows}
 
-        return await run_db(_sync)
+        return await db_call(_srch)
 
-    @mcp.tool(
-        name="manage_channel_baskets",
-        description=(
-            "List, create, or apply Channel Buckets, search the 6,300+ channel catalog, or start/stop live stream ingestion. "
-            "Supported actions: 'list_active', 'list_baskets', 'apply_pack', 'create_basket', 'search_catalog', 'start_ingestion', 'stop_ingestion'."
-        ),
-    )
+    @mcp.tool(name="manage_channel_baskets", description="List, create, or apply Channel Buckets, search catalog, or start/stop ingestion.")
     async def manage_channel_baskets(
-        action: str = "list_baskets",
-        pack_id: Optional[str] = None,
-        basket_name: Optional[str] = None,
-        countries: Optional[list[str]] = None,
-        languages: Optional[list[str]] = None,
-        categories: Optional[list[str]] = None,
-        search: Optional[str] = None,
+        action: str = "list_baskets", pack_id: Optional[str] = None, basket_name: Optional[str] = None,
+        countries: Optional[list[str]] = None, languages: Optional[list[str]] = None,
+        categories: Optional[list[str]] = None, search: Optional[str] = None,
     ) -> dict[str, Any]:
-        rt = get_runtime()
-        args: dict[str, Any] = {"action": action}
-        if pack_id:
-            args["pack_id"] = pack_id
-        if basket_name:
-            args["basket_name"] = basket_name
-        if countries:
-            args["countries"] = countries
-        if languages:
-            args["languages"] = languages
-        if categories:
-            args["categories"] = categories
-        if search:
-            args["search"] = search
-        return await rt.chief._tool_manage_streams(args)
+        args = {k: v for k, v in {"action": action, "pack_id": pack_id, "basket_name": basket_name, "countries": countries, "languages": languages, "categories": categories, "search": search}.items() if v is not None}
+        return await get_runtime().chief._tool_manage_streams(args)
 
-    @mcp.tool(
-        name="ask_chief_analyst",
-        description="Send a natural-language analytical question or multi-step broadcast directive to Subcarrier's Chief Analyst.",
-    )
+    @mcp.tool(name="ask_chief_analyst", description="Send an analytical question or broadcast directive to Subcarrier's Chief Analyst.")
     async def ask_chief_analyst(question: str, session_id: str = "mcp") -> dict[str, Any]:
-        rt = get_runtime()
-        res = await rt.chief.chat(question, session_id=session_id)
-        return {
-            "reply": res.get("reply", ""),
-            "tool_events": res.get("tool_events", []),
-        }
+        res = await get_runtime().chief.chat(question, session_id=session_id)
+        return {"reply": res.get("reply", ""), "tool_events": res.get("tool_events", [])}
 
     @mcp.resource("subcarrier://status")
     async def resource_status() -> dict[str, Any]:
@@ -493,48 +199,24 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
 
     @mcp.resource("subcarrier://watches/{mission_id}/brief")
     async def resource_watch_brief(mission_id: str) -> str:
-        rt = get_runtime()
-        exported = await rt.mission_engine.export_dossier_markdown(mission_id)
-        if exported is None:
-            return f"# Watch `{mission_id}` not found"
-        return exported[1]
+        exp = await get_runtime().mission_engine.export_dossier_markdown(mission_id)
+        return exp[1] if exp else f"# Watch `{mission_id}` not found"
 
     @mcp.resource("subcarrier://baskets")
     async def resource_baskets() -> dict[str, Any]:
-        def _sync() -> dict[str, Any]:
-            session = get_session(get_engine())
-            try:
-                return {"baskets": list_baskets(session)}
-            finally:
-                session.close()
-
-        return await run_db(_sync)
+        return await db_call(lambda s: {"baskets": list_baskets(s)})
 
     @mcp.resource("ui://subcarrier/trends-chart", mime_type="text/html")
     def resource_mcp_app_trends_chart() -> str:
         return MCP_APP_TRENDS_HTML
 
-    @mcp.prompt(
-        name="executive_airwaves_brief",
-        description="Generate a concise executive briefing across all active Subcarrier Watches and recent broadcasts.",
-    )
+    @mcp.prompt(name="executive_airwaves_brief", description="Generate a concise executive briefing across active Subcarrier Watches.")
     def prompt_executive_brief() -> str:
-        return (
-            "Call `get_broadcast_pulse` and `list_watches`, then inspect `compare_broadcast_trends` for top Watches. "
-            "Deliver a calm, high-signal executive brief stating: (1) what shifted vs. baseline, (2) Net Stance splits across networks, "
-            "and (3) the sharpest verbatim on-air quotes."
-        )
+        return "Call `get_broadcast_pulse` and `list_watches`, then inspect `compare_broadcast_trends`. State baseline shifts, Net Stance splits, and verbatim quotes."
 
-    @mcp.prompt(
-        name="framing_divergence_audit",
-        description="Compare how different TV networks and countries are framing a topic right now.",
-    )
+    @mcp.prompt(name="framing_divergence_audit", description="Compare how different TV networks and countries frame a topic right now.")
     def prompt_framing_audit(topic: str) -> str:
-        return (
-            f"Use `compare_broadcast_trends` and `search_live_tv` to examine coverage of '{topic}'. "
-            "Contrast which outlet broke key claims first (`pickup_lag_min`), how Net Stance differs across networks, "
-            "and note any coverage blind spots in the active Channel Bucket."
-        )
+        return f"Use `compare_broadcast_trends` and `search_live_tv` on '{topic}'. Contrast first-mover lag (`pickup_lag_min`), Net Stance, and Bucket blind spots."
 
     return mcp
 
@@ -558,15 +240,6 @@ MCP_EXPOSED_CAPABILITIES: dict[str, Any] = {
         {"name": "get_broadcast_pulse", "summary": "System status, alerts & 'Spotted on Air' live topics"},
         {"name": "ask_chief_analyst", "summary": "Delegate multi-step broadcast synthesis to Chief Analyst"},
     ],
-    "resources": [
-        "subcarrier://status",
-        "subcarrier://watches",
-        "subcarrier://watches/{mission_id}/brief",
-        "subcarrier://baskets",
-        "ui://subcarrier/trends-chart",
-    ],
-    "prompts": [
-        "executive_airwaves_brief",
-        "framing_divergence_audit",
-    ],
+    "resources": ["subcarrier://status", "subcarrier://watches", "subcarrier://watches/{mission_id}/brief", "subcarrier://baskets", "ui://subcarrier/trends-chart"],
+    "prompts": ["executive_airwaves_brief", "framing_divergence_audit"],
 }

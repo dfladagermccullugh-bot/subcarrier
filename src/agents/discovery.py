@@ -1,502 +1,221 @@
 from __future__ import annotations
 
-from collections import Counter
-from datetime import datetime, timedelta, timezone
 import re
+from collections import Counter, defaultdict
+from datetime import timedelta
 from typing import Any, Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..storage.catalog import channel_matches_languages, resolve_channels_for_basket_id
-from ..storage.models import (
-    Channel,
-    Mission,
-    SignalCluster,
-    SignalHit,
-    StreamBasket,
-    TranscriptPulse,
-)
+from ..core.invariants import classify_pole, compute_net_stance
+from ..storage.catalog import ChannelSnap, compile_scope_matcher, get_catalog_index
+from ..storage.models import Mission, SignalCluster, SignalHit, StreamBasket, TranscriptPulse, utcnow
+from .baseline import compute_baseline_movements_batch
 
-
-_GENERIC_STOP = {
+_GENERIC_STOP = frozenset({
     "the", "and", "for", "that", "this", "with", "from", "have", "will", "what", "about",
     "into", "your", "they", "their", "there", "been", "were", "said", "says", "just",
     "going", "know", "like", "people", "right", "now", "here", "more", "very", "also",
     "over", "after", "before", "would", "could", "should", "today", "news", "breaking",
     "report", "live", "watch", "president", "senator", "minister", "government", "country",
-}
+})
+_PROPER_RE = re.compile(r"\b([A-Z][a-zA-Z0-9\-]+(?:\s+[A-Z][a-zA-Z0-9\-]+){1,2})\b")
 
 
-def compute_mission_coverage(
-    session: Session,
-    mission: Mission,
-    ingestion_running: bool,
+def _coverage_from_context(
+    session: Session, mission: Mission, ingestion_running: bool,
+    active_snaps: list[ChannelSnap], baskets_by_id: dict[str, StreamBasket], active_global_name: str,
 ) -> dict[str, Any]:
-    """
-    Computes transparent channel coverage and actionable blind-spot hints for a Watch
-    (following NN/g's context-boundary & coverage-transparency pattern).
-    """
-    active_channels = (
-        session.query(Channel)
-        .filter(Channel.is_active.is_(True))
-        .order_by(Channel.is_pinned_rt.desc(), Channel.health_score.desc())
-        .all()
-    )
     scope = mission.channel_scope or {}
     basket_id = str(scope.get("basket_id") or "").strip() or None
-    basket_name: Optional[str] = None
-    basket_allowed_ids: Optional[set[str]] = None
-    if basket_id:
-        bsk = session.get(StreamBasket, basket_id)
-        if bsk:
-            basket_name = bsk.name
-            basket_allowed_ids = {
-                c.id for c in resolve_channels_for_basket_id(session, basket_id, limit=60)
-            }
-
-    scope_countries = {str(c).strip().upper() for c in (scope.get("countries") or []) if str(c).strip()}
-    scope_ids = {str(cid).strip() for cid in (scope.get("channel_ids") or []) if str(cid).strip()}
-    scope_langs = [str(l).strip().lower() for l in (scope.get("languages") or []) if str(l).strip()]
-    scope_cats = {str(c).strip().lower() for c in (scope.get("categories") or []) if str(c).strip()}
-
-    matched: list[Channel] = []
-    for ch in active_channels:
-        if basket_allowed_ids is not None and ch.id not in basket_allowed_ids:
-            continue
-        if scope_ids and ch.id not in scope_ids:
-            continue
-        if scope_countries and (ch.country or "").upper() not in scope_countries:
-            continue
-        if scope_langs and not channel_matches_languages(ch.languages, scope_langs):
-            continue
-        if scope_cats and not ({c.lower() for c in ch.categories} & scope_cats):
-            continue
-        matched.append(ch)
+    bsk = baskets_by_id.get(basket_id) if basket_id else None
+    matcher = compile_scope_matcher(session, scope, basket_limit=60)
+    matched = [ch for ch in active_snaps if matcher.matches(ch.id, ch.country, None, ch.category)]
 
     countries = sorted({ch.country for ch in matched if ch.country})
-    langs = sorted({l for ch in matched for l in (ch.languages or []) if l})
-    categories = sorted({c for ch in matched for c in (ch.categories or []) if c})
+    langs = sorted({l for ch in matched for l in ch.languages if l})
+    categories = sorted({c for ch in matched for c in ch.categories if c})
+    cty_lbl = (", ".join(countries[:4]) + (f" +{len(countries) - 4}" if len(countries) > 4 else "")) or "Global"
 
     gap_hint: Optional[str] = None
     gap_action: Optional[dict[str, Any]] = None
-
-    if len(active_channels) == 0:
-        summary = "No TV channels armed yet"
-        gap_hint = "Select a channel basket so Subcarrier knows which broadcasts to listen to."
-        gap_action = {"type": "open_streams", "label": "Choose Channels"}
-    elif len(matched) == 0:
-        summary = f"0 of {len(active_channels)} active channels match this Watch's filters"
-        gap_hint = "Your active channel lineup doesn't overlap with this Watch's country or language filter."
-        gap_action = {"type": "clear_scope", "label": "Broaden Watch Scope"}
+    if not active_snaps:
+        summary, gap_hint, gap_action = "No TV channels armed yet", "Select a channel basket so Subcarrier knows which broadcasts to listen to.", {"type": "open_streams", "label": "Choose Channels"}
+    elif not matched:
+        summary, gap_hint, gap_action = f"0 of {len(active_snaps)} active channels match this Watch's filters", "Your active channel lineup doesn't overlap with this Watch's country or language filter.", {"type": "clear_scope", "label": "Broaden Watch Scope"}
     elif not ingestion_running:
-        cty_label = ", ".join(countries[:4]) + (f" +{len(countries) - 4}" if len(countries) > 4 else "")
-        summary = f"{len(matched)} matching channels ready ({cty_label or 'Global'}) · Paused"
-        gap_hint = f"Live listening is paused — {len(matched)} channels are armed and ready when you want live updates."
-        gap_action = {"type": "start_ingestion", "label": "Start Listening"}
+        summary, gap_hint, gap_action = f"{len(matched)} matching channels ready ({cty_lbl}) · Paused", f"Live listening is paused — {len(matched)} channels are armed and ready when you want live updates.", {"type": "start_ingestion", "label": "Start Listening"}
     else:
-        cty_label = ", ".join(countries[:4]) + (f" +{len(countries) - 4}" if len(countries) > 4 else "")
-        summary = f"Listening to {len(matched)} channels ({cty_label or 'Global'})"
-        if len(countries) == 1 and countries[0] == "US" and not scope_countries and not basket_id:
+        summary = f"Listening to {len(matched)} channels ({cty_lbl})"
+        if countries == ["US"] and not scope.get("countries") and not basket_id:
             gap_hint = "Only US streams are currently active — international broadcasts aren't in your active bucket."
-            gap_action = {
-                "type": "apply_basket",
-                "basket_id": "multilingual_osint",
-                "pack_id": "multilingual_osint",
-                "label": "Add International News",
-            }
-
-    active_global_bsk = (
-        session.query(StreamBasket).filter(StreamBasket.is_active_basket.is_(True)).first()
-    )
+            gap_action = {"type": "apply_basket", "basket_id": "multilingual_osint", "pack_id": "multilingual_osint", "label": "Add International News"}
 
     return {
-        "ingestion_running": ingestion_running,
-        "basket_id": basket_id,
-        "basket_name": basket_name or (active_global_bsk.name if active_global_bsk else "Custom Lineup"),
-        "is_custom_bucket_bound": bool(basket_id),
-        "total_active_channels": len(active_channels),
-        "matching_active_channels": len(matched),
-        "countries": countries,
-        "languages": langs[:8],
-        "categories": categories[:6],
-        "channel_sample": [ch.name for ch in matched[:5]],
-        "summary": summary,
-        "gap_hint": gap_hint,
-        "gap_action": gap_action,
+        "ingestion_running": ingestion_running, "basket_id": basket_id,
+        "basket_name": (bsk.name if bsk else None) or active_global_name,
+        "is_custom_bucket_bound": bool(basket_id), "total_active_channels": len(active_snaps),
+        "matching_active_channels": len(matched), "countries": countries, "languages": langs[:8],
+        "categories": categories[:6], "channel_sample": [ch.name for ch in matched[:5]],
+        "summary": summary, "gap_hint": gap_hint, "gap_action": gap_action,
     }
 
 
-def compute_watch_surface_summary(
-    mission: Mission,
-    baseline: dict[str, Any],
-    clusters: list[SignalCluster],
-    recent_hits: list[SignalHit],
-) -> dict[str, Any]:
-    """
-    Produces crisp Google-Trends-style surface metrics so Level 1 never dumps 250 words
-    of prose:
-      - `headline_takeaway`: single plain-English sentence (<= 28 words)
-      - `net_stance_score`: survey-style [-100..+100] Net Stance Index (% supportive - % critical)
-      - `stance_label`: human-readable stance balance
-      - `top_angles`: up to 3 compact angle tags for table breakdown pills
-    """
+def compute_mission_coverage(session: Session, mission: Mission, ingestion_running: bool) -> dict[str, Any]:
+    active_snaps = sorted([s for s in get_catalog_index(session).snaps if s.is_active], key=lambda s: (not s.is_pinned_rt, -s.health_score, s.name))
+    baskets = {b.id: b for b in session.query(StreamBasket).all()}
+    active_global = next((b.name for b in baskets.values() if b.is_active_basket), "Custom Lineup")
+    return _coverage_from_context(session, mission, ingestion_running, active_snaps, baskets, active_global)
+
+
+def compute_watch_surface_summary(mission: Mission, baseline: dict[str, Any], clusters: list[SignalCluster], recent_hits: list[SignalHit]) -> dict[str, Any]:
     poles = baseline.get("poles_1h") or {"critical": 0, "neutral": 0, "supportive": 0}
-    sup = int(poles.get("supportive") or 0)
-    neu = int(poles.get("neutral") or 0)
-    crit = int(poles.get("critical") or 0)
-    tot_poles = sup + neu + crit
-
-    if tot_poles == 0 and recent_hits:
+    sup, neu, crit = int(poles.get("supportive") or 0), int(poles.get("neutral") or 0), int(poles.get("critical") or 0)
+    if (sup + neu + crit) == 0 and recent_hits:
         for h in recent_hits:
-            st = (h.stance or "").lower()
-            se = (h.sentiment or "").lower()
-            if st == "supportive" or se == "positive":
-                sup += 1
-            elif st in {"critical", "skeptical"} or se in {"negative", "alarmed"}:
-                crit += 1
-            else:
-                neu += 1
-        tot_poles = sup + neu + crit
+            p = classify_pole(h.sentiment, h.stance)
+            sup += p == "supportive"; crit += p == "critical"; neu += p == "neutral"
 
-    if tot_poles > 0:
-        net_stance = int(round(100.0 * (sup - crit) / tot_poles))
-        sup_pct = round(100.0 * sup / tot_poles, 1)
-        neu_pct = round(100.0 * neu / tot_poles, 1)
-        crit_pct = round(100.0 * crit / tot_poles, 1)
-    else:
-        net_stance = 0
-        sup_pct = 0.0
-        neu_pct = 100.0
-        crit_pct = 0.0
+    tot = sup + neu + crit
+    net_stance = compute_net_stance(sup, neu, crit)
+    sup_p, neu_p, crit_p = (round(100.0 * sup / tot, 1), round(100.0 * neu / tot, 1), round(100.0 * crit / tot, 1)) if tot > 0 else (0.0, 100.0, 0.0)
+    stance_label = "No quotes yet" if tot == 0 else (f"Critical ({net_stance})" if net_stance <= -25 else (f"Supportive (+{net_stance})" if net_stance >= 25 else (f"Balanced ({net_stance:+d})" if net_stance != 0 else "Balanced (0)")))
 
-    if tot_poles == 0:
-        stance_label = "No quotes yet"
-    elif net_stance <= -25:
-        stance_label = f"Critical ({net_stance})"
-    elif net_stance >= 25:
-        stance_label = f"Supportive (+{net_stance})"
-    else:
-        stance_label = f"Balanced ({net_stance:+d})" if net_stance != 0 else "Balanced (0)"
+    top_angles = [{"id": c.id, "title": c.cluster_title, "hit_count": c.hit_count, "first_channel": c.first_seen_channel_name, "channel_diversity": len(c.unique_channels)} for c in clusters[:4] if c.cluster_title]
 
-    top_angles = [
-        {
-            "id": c.id,
-            "title": c.cluster_title,
-            "hit_count": c.hit_count,
-            "first_channel": c.first_seen_channel_name,
-            "channel_diversity": len((c.to_dict().get("unique_channels") or [])),
-        }
-        for c in clusters[:4]
-        if c.cluster_title
-    ]
-
-    # Build a crisp, zero-jargon 1-sentence takeaway
     if clusters:
         lead = clusters[0]
-        cd = lead.to_dict()
-        outlets = cd.get("unique_channels") or []
+        outlets = lead.unique_channels
         if len(outlets) >= 2:
-            others = [o for o in outlets if o != lead.first_seen_channel_name]
-            follow_txt = others[0] if len(others) == 1 else f"{others[0]} and {len(others) - 1} more"
-            headline = (
-                f"{lead.first_seen_channel_name} broke “{lead.cluster_title}”, "
-                f"followed by {follow_txt} ({lead.hit_count} mentions)."
-            )
+            others = [o for o in outlets if o != lead.first_seen_channel_name] or outlets[1:]
+            follow = others[0] if len(others) == 1 else f"{others[0]} and {len(others) - 1} more"
+            headline = f"{lead.first_seen_channel_name} broke “{lead.cluster_title}”, followed by {follow} ({lead.hit_count} mentions)."
         else:
-            headline = (
-                f"Leading angle on {lead.first_seen_channel_name}: "
-                f"“{lead.cluster_title}” ({lead.hit_count} mention{'s' if lead.hit_count != 1 else ''})."
-            )
+            headline = f"Leading angle on {lead.first_seen_channel_name}: “{lead.cluster_title}” ({lead.hit_count} mention{'s' if lead.hit_count != 1 else ''})."
     elif recent_hits:
-        h0 = recent_hits[0]
-        snippet = (h0.verified_quote or "").strip()
-        if len(snippet) > 95:
-            snippet = snippet[:92].rstrip() + "…"
-        headline = f"Latest on {h0.channel_name}: “{snippet}”"
+        snip = (recent_hits[0].verified_quote or "").strip()
+        headline = f"Latest on {recent_hits[0].channel_name}: “{snip[:92].rstrip() + '…' if len(snip) > 95 else snip}”"
     elif mission.status != "active":
         headline = "Paused — toggle Live ON anytime to resume listening across TV streams."
     else:
         headline = "Listening for matching broadcast segments across active TV channels."
 
     return {
-        "headline_takeaway": headline,
-        "net_stance_score": net_stance,
-        "stance_label": stance_label,
-        "stance_breakdown_pct": {
-            "supportive": sup_pct,
-            "neutral": neu_pct,
-            "critical": crit_pct,
-            "n": tot_poles,
-        },
+        "headline_takeaway": headline, "net_stance_score": net_stance, "stance_label": stance_label,
+        "stance_breakdown_pct": {"supportive": sup_p, "neutral": neu_p, "critical": crit_p, "n": tot},
         "top_angles": top_angles,
     }
 
 
 def compute_mission_suggestions(
-    session: Session,
-    mission: Mission,
-    baseline: dict[str, Any],
-    clusters: list[SignalCluster],
-    recent_hits: list[SignalHit],
-    coverage: dict[str, Any],
+    session: Session, mission: Mission, baseline: dict[str, Any], clusters: list[SignalCluster],
+    recent_hits: list[SignalHit], coverage: dict[str, Any], recent_pulses_4h: Optional[int] = None,
 ) -> list[dict[str, Any]]:
-    """
-    Generates 2-4 contextual 'latent intent' discovery actions tailored to what is
-    actually happening inside this Watch right now, helping users discover analytical
-    moves they may not have thought to ask for.
-    """
-    suggestions: list[dict[str, Any]] = []
-
-    # 1. Cross-network framing comparison when >=2 outlets covered a story cluster or the Watch
-    multi_outlet_cluster = next(
-        (c for c in clusters if len(c.to_dict().get("unique_channels") or []) >= 2),
-        None,
-    )
-    if multi_outlet_cluster is not None:
-        cd = multi_outlet_cluster.to_dict()
-        chans = cd.get("unique_channels") or []
-        ch_a, ch_b = chans[0], chans[1]
-        suggestions.append(
-            {
-                "id": f"cmp-{multi_outlet_cluster.id}",
-                "kind": "framing",
-                "label": f"Compare {ch_a} vs. {ch_b}",
-                "description": f'Both covered "{multi_outlet_cluster.cluster_title}" — contrast their framing and tone.',
-                "action_type": "prompt",
-                "payload": {
-                    "prompt": (
-                        f'In my Watch "{mission.title}", compare how {ch_a} and {ch_b} are framing '
-                        f'"{multi_outlet_cluster.cluster_title}". Quote both sides directly and note who broke it first.'
-                    )
-                },
-            }
-        )
+    sug: list[dict[str, Any]] = []
+    multi_cl = next((c for c in clusters if len(c.unique_channels) >= 2), None)
+    if multi_cl is not None:
+        ca, cb = multi_cl.unique_channels[:2]
+        sug.append({"id": f"cmp-{multi_cl.id}", "kind": "framing", "label": f"Compare {ca} vs. {cb}", "description": f'Both covered "{multi_cl.cluster_title}" — contrast their framing and tone.', "action_type": "prompt", "payload": {"prompt": f'In my Watch "{mission.title}", compare how {ca} and {cb} are framing "{multi_cl.cluster_title}". Quote both sides directly and note who broke it first.'}})
     else:
-        distinct_hit_channels = list(dict.fromkeys(h.channel_name for h in recent_hits if h.channel_name))
-        if len(distinct_hit_channels) >= 2:
-            ch_a, ch_b = distinct_hit_channels[0], distinct_hit_channels[1]
-            suggestions.append(
-                {
-                    "id": f"cmp-hits-{mission.id}",
-                    "kind": "framing",
-                    "label": f"Contrast {ch_a} & {ch_b}",
-                    "description": "See where broadcast tone, emphasis, and cited sources diverge across networks.",
-                    "action_type": "prompt",
-                    "payload": {
-                        "prompt": (
-                            f'Compare how {ch_a} and {ch_b} are covering "{mission.title}" based on our captured quotes.'
-                        )
-                    },
-                }
-            )
+        d_ch = list(dict.fromkeys(h.channel_name for h in recent_hits if h.channel_name))
+        if len(d_ch) >= 2:
+            ca, cb = d_ch[:2]
+            sug.append({"id": f"cmp-hits-{mission.id}", "kind": "framing", "label": f"Contrast {ca} & {cb}", "description": "See where broadcast tone, emphasis, and cited sources diverge across networks.", "action_type": "prompt", "payload": {"prompt": f'Compare how {ca} and {cb} are covering "{mission.title}" based on our captured quotes.'}})
 
-    # 2. Spin off a distinct emerging sub-story or recurring entity as its own dedicated Watch
-    title_low = mission.title.lower()
-    spinoff_cluster = next(
-        (
-            c
-            for c in clusters
-            if c.hit_count >= 2
-            and c.cluster_title
-            and c.cluster_title.lower() not in title_low
-        ),
-        None,
-    )
-    if spinoff_cluster is not None:
-        suggestions.append(
-            {
-                "id": f"spinoff-{spinoff_cluster.id}",
-                "kind": "spinoff",
-                "label": f'Track "{spinoff_cluster.cluster_title[:42]}" separately',
-                "description": (
-                    f"First spotted on {spinoff_cluster.first_seen_channel_name} ({spinoff_cluster.hit_count} mentions) "
-                    "— spin off a dedicated Watch."
-                ),
-                "action_type": "spawn_watch",
-                "payload": {
-                    "title": spinoff_cluster.cluster_title[:80],
-                    "objective_prompt": (
-                        f"Monitor live broadcast developments, official statements, and cross-network framing regarding: "
-                        f"{spinoff_cluster.cluster_title}. Capture verbatim quotes, speaker roles, and stance shifts."
-                    ),
-                },
-            }
-        )
+    t_low = mission.title.lower()
+    spinoff = next((c for c in clusters if c.hit_count >= 2 and c.cluster_title and c.cluster_title.lower() not in t_low), None)
+    if spinoff is not None:
+        sug.append({"id": f"spinoff-{spinoff.id}", "kind": "spinoff", "label": f'Track "{spinoff.cluster_title[:42]}" separately', "description": f"First spotted on {spinoff.first_seen_channel_name} ({spinoff.hit_count} mentions) — spin off a dedicated Watch.", "action_type": "spawn_watch", "payload": {"title": spinoff.cluster_title[:80], "objective_prompt": f"Monitor live broadcast developments, official statements, and cross-network framing regarding: {spinoff.cluster_title}. Capture verbatim quotes, speaker roles, and stance shifts."}})
     else:
-        entity_counts: Counter[str] = Counter()
-        for h in recent_hits:
-            hd = h.to_dict()
-            for ent in (hd.get("entities") or []):
-                clean_ent = str(ent).strip()
-                if len(clean_ent) >= 3 and clean_ent.lower() not in title_low:
-                    entity_counts[clean_ent] += 1
-        if entity_counts:
-            top_entity, count = entity_counts.most_common(1)[0]
-            if count >= 2:
-                suggestions.append(
-                    {
-                        "id": f"ent-{mission.id}-{top_entity[:16]}",
-                        "kind": "spinoff",
-                        "label": f'Create Watch on "{top_entity}"',
-                        "description": f'Named in {count} verified quotes under "{mission.title}".',
-                        "action_type": "spawn_watch",
-                        "payload": {
-                            "title": f"{top_entity} broadcast watch",
-                            "objective_prompt": (
-                                f"Track all live broadcast coverage, claims, and reactions involving {top_entity}, "
-                                f"including how different networks frame its role."
-                            ),
-                        },
-                    }
-                )
+        ent_c = Counter(ce for h in recent_hits for ent in h.entities if len(ce := str(ent).strip()) >= 3 and ce.lower() not in t_low)
+        if ent_c and ent_c.most_common(1)[0][1] >= 2:
+            top_e, cnt = ent_c.most_common(1)[0]
+            sug.append({"id": f"ent-{mission.id}-{top_e[:16]}", "kind": "spinoff", "label": f'Create Watch on "{top_e}"', "description": f'Named in {cnt} verified quotes under "{mission.title}".', "action_type": "spawn_watch", "payload": {"title": f"{top_e} broadcast watch", "objective_prompt": f"Track all live broadcast coverage, claims, and reactions involving {top_e}, including how different networks frame its role."}})
 
-    # 3. Tone skew / counter-narrative check OR historical rescan if sparse
     poles = baseline.get("poles_1h") or {}
-    hits_1h = int(baseline.get("hits_1h") or 0)
-    crit_pct = float(baseline.get("critical_pct_1h") or 0.0)
+    hits_1h, crit_pct = int(baseline.get("hits_1h") or 0), float(baseline.get("critical_pct_1h") or 0.0)
     if hits_1h >= 3 and (crit_pct >= 65.0 or int(poles.get("supportive") or 0) == 0):
-        suggestions.append(
-            {
-                "id": f"counter-{mission.id}",
-                "kind": "counterpoint",
-                "label": "Search for opposing viewpoints",
-                "description": f"Recent mentions lean {int(round(crit_pct))}% critical/skeptical — check all transcripts for supportive or alternative arguments.",
-                "action_type": "prompt",
-                "payload": {
-                    "prompt": (
-                        f'Recent hits on "{mission.title}" skew critical. Search all live transcripts from the past 4 hours '
-                        f"for any supportive arguments, official defenses, or counter-narratives."
-                    )
-                },
-            }
-        )
+        sug.append({"id": f"counter-{mission.id}", "kind": "counterpoint", "label": "Search for opposing viewpoints", "description": f"Recent mentions lean {int(round(crit_pct))}% critical/skeptical — check all transcripts for supportive or alternative arguments.", "action_type": "prompt", "payload": {"prompt": f'Recent hits on "{mission.title}" skew critical. Search all live transcripts from the past 4 hours for any supportive arguments, official defenses, or counter-narratives.'}})
     elif (mission.hit_count or 0) < 3:
-        recent_pulses_4h = (
-            session.query(func.count(TranscriptPulse.id))
-            .filter(TranscriptPulse.created_at >= datetime.now(timezone.utc) - timedelta(hours=4))
-            .scalar()
-            or 0
-        )
-        if recent_pulses_4h > 0:
-            suggestions.append(
-                {
-                    "id": f"rescan-{mission.id}",
-                    "kind": "rescan",
-                    "label": "Scan past 4 hours of airwaves",
-                    "description": f"Check {recent_pulses_4h:,} already-captured transcript segments and refresh this brief.",
-                    "action_type": "rescan",
-                    "payload": {"minutes": 240},
-                }
-            )
+        p4h = recent_pulses_4h if recent_pulses_4h is not None else (session.query(func.count(TranscriptPulse.id)).filter(TranscriptPulse.created_at >= utcnow() - timedelta(hours=4)).scalar() or 0)
+        if p4h > 0:
+            sug.append({"id": f"rescan-{mission.id}", "kind": "rescan", "label": "Scan past 4 hours of airwaves", "description": f"Check {p4h:,} already-captured transcript segments and refresh this brief.", "action_type": "rescan", "payload": {"minutes": 240}})
 
-    # 4. Coverage blind-spot action if present
-    gap_action = coverage.get("gap_action")
-    if gap_action and len(suggestions) < 4:
-        suggestions.append(
-            {
-                "id": f"gap-{mission.id}",
-                "kind": "coverage",
-                "label": gap_action["label"],
-                "description": coverage.get("gap_hint") or "Broaden active broadcast sources.",
-                "action_type": gap_action["type"],
-                "payload": gap_action,
-            }
-        )
+    if (ga := coverage.get("gap_action")) and len(sug) < 4:
+        sug.append({"id": f"gap-{mission.id}", "kind": "coverage", "label": ga["label"], "description": coverage.get("gap_hint") or "Broaden active broadcast sources.", "action_type": ga["type"], "payload": ga})
+    return sug[:4]
 
-    return suggestions[:4]
+
+def hydrate_watches_batch(session: Session, missions: list[Mission], ingestion_running: bool, cluster_limit: int = 8, hit_limit: int = 12) -> list[dict[str, Any]]:
+    if not missions:
+        return []
+    m_ids = [m.id for m in missions]
+    baselines = compute_baseline_movements_batch(session, missions)
+    hits_by_m: dict[str, list[SignalHit]] = defaultdict(list)
+    rn_col = func.row_number().over(partition_by=SignalHit.mission_id, order_by=SignalHit.created_at.desc()).label("rn")
+    subq = session.query(SignalHit.id, rn_col).filter(SignalHit.mission_id.in_(m_ids)).subquery()
+    top_hit_ids = [r[0] for r in session.query(subq.c.id).filter(subq.c.rn <= hit_limit).all()]
+    if top_hit_ids:
+        for h in session.query(SignalHit).filter(SignalHit.id.in_(top_hit_ids)).order_by(SignalHit.created_at.desc()).all():
+            hits_by_m[h.mission_id].append(h)
+    active_snaps = sorted([s for s in get_catalog_index(session).snaps if s.is_active], key=lambda s: (not s.is_pinned_rt, -s.health_score, s.name))
+    baskets = {b.id: b for b in session.query(StreamBasket).all()}
+    active_global = next((b.name for b in baskets.values() if b.is_active_basket), "Custom Lineup")
+
+    clusters_by_m: dict[str, list[SignalCluster]] = defaultdict(list)
+    for cl in session.query(SignalCluster).filter(SignalCluster.mission_id.in_(m_ids)).order_by(SignalCluster.velocity_score.desc(), SignalCluster.last_seen_at.desc()).all():
+        if len(clusters_by_m[cl.mission_id]) < cluster_limit:
+            clusters_by_m[cl.mission_id].append(cl)
+
+    pulses_4h = session.query(func.count(TranscriptPulse.id)).filter(TranscriptPulse.created_at >= utcnow() - timedelta(hours=4)).scalar() or 0
+    out = []
+    for m in missions:
+        cls, hts, base = clusters_by_m[m.id], hits_by_m[m.id], baselines[m.id]
+        cov = _coverage_from_context(session, m, ingestion_running, active_snaps, baskets, active_global)
+        d = m.to_dict()
+        d.update({
+            "baseline": base, "coverage": cov,
+            "surface": compute_watch_surface_summary(m, base, cls, hts),
+            "suggestions": compute_mission_suggestions(session, m, base, cls, hts, cov, recent_pulses_4h=pulses_4h),
+            "clusters": [c.to_dict() for c in cls], "recent_hits": [h.to_dict() for h in hts],
+        })
+        out.append(d)
+    return out
 
 
 def compute_global_discovery(session: Session, ingestion_running: bool) -> dict[str, Any]:
-    """
-    Surfaces ambient 'Spotted on Air' topics from recent transcripts plus curated starter
-    Watches so users immediately see things happening on live TV they might want to explore.
-    """
-    since = datetime.now(timezone.utc) - timedelta(hours=6)
-    recent_pulses = (
-        session.query(TranscriptPulse)
-        .filter(TranscriptPulse.created_at >= since)
-        .order_by(TranscriptPulse.id.desc())
-        .limit(120)
-        .all()
-    )
-    active_missions = session.query(Mission).filter(Mission.status == "active").all()
-    watched_terms = {
-        kw.lower()
-        for m in active_missions
-        for kw in ([m.title] + (m.bm25_keywords or [])[:8])
-        if kw
-    }
+    recent_pulses = session.query(TranscriptPulse).filter(TranscriptPulse.created_at >= utcnow() - timedelta(hours=6)).order_by(TranscriptPulse.id.desc()).limit(120).all()
+    watched = {kw.lower() for m in session.query(Mission).filter(Mission.status == "active").all() for kw in ([m.title] + (m.bm25_keywords or [])[:8]) if kw}
 
-    # Extract capitalized multi-word proper noun phrases from recent English transcripts
-    phrase_counter: Counter[str] = Counter()
-    phrase_channels: dict[str, set[str]] = {}
-    proper_re = re.compile(r"\b([A-Z][a-zA-Z0-9\-]+(?:\s+[A-Z][a-zA-Z0-9\-]+){1,2})\b")
-
+    phrase_c: Counter[str] = Counter()
+    phrase_ch: dict[str, set[str]] = {}
     for p in recent_pulses:
-        txt = p.text_en or ""
-        seen_in_pulse: set[str] = set()
-        for match in proper_re.finditer(txt):
-            cand = match.group(1).strip()
-            words = cand.split()
-            if any(w.lower() in _GENERIC_STOP for w in words):
-                continue
-            if len(cand) < 6 or cand.lower() in watched_terms:
-                continue
-            seen_in_pulse.add(cand)
-        for cand in seen_in_pulse:
-            phrase_counter[cand] += 1
-            phrase_channels.setdefault(cand, set()).add(p.channel_name)
+        seen = {
+            cand for m in _PROPER_RE.finditer(p.text_en or "")
+            if len(cand := m.group(1).strip()) >= 6 and cand.lower() not in watched
+            and not any(w.lower() in _GENERIC_STOP for w in cand.split())
+        }
+        for c in seen:
+            phrase_c[c] += 1; phrase_ch.setdefault(c, set()).add(p.channel_name)
 
-    spotted_on_air: list[dict[str, Any]] = []
-    for phrase, count in phrase_counter.most_common(12):
-        chans = sorted(phrase_channels.get(phrase, set()))
-        if count >= 2:
-            spotted_on_air.append(
-                {
-                    "topic": phrase,
-                    "mentions": count,
-                    "channels": chans[:3],
-                    "prompt": f"Monitor live broadcast coverage, claims, and network framing around {phrase}.",
-                    "ask_prompt": f"What are live TV channels saying right now about {phrase}?",
-                }
-            )
-        if len(spotted_on_air) >= 4:
-            break
-
-    active_channels_count = session.query(func.count(Channel.id)).filter(Channel.is_active.is_(True)).scalar() or 0
-
-    curated_ideas = [
+    spotted = [
         {
-            "title": "Central bank rates & market stress",
-            "subtitle": "Track rate-cut odds, bond yields, and inflation commentary across business & news TV",
-            "action_type": "spawn_watch",
-            "prompt": (
-                "Monitor live coverage for central bank rate decisions, bond yield spikes, recession warnings, "
-                "or inflation surprises. Capture verbatim quotes, speaker roles, and market sentiment."
-            ),
-        },
-        {
-            "title": "Energy grid strain & power prices",
-            "subtitle": "Watch regional and national stations for blackout warnings, AI data-center load, or utility spikes",
-            "action_type": "spawn_watch",
-            "prompt": (
-                "Watch active TV streams for discussions of electricity grid strain, utility rate hikes, "
-                "data-center power demand, or outage warnings. Track framing and regional impact."
-            ),
-        },
-        {
-            "title": "What's leading the airwaves right now?",
-            "subtitle": "Synthesize a quick executive rundown across all recently captured TV transcripts",
-            "action_type": "prompt",
-            "prompt": "Give me a crisp executive summary of the top stories being discussed across all captured live TV transcripts right now.",
-        },
-    ]
+            "topic": ph, "mentions": cnt, "channels": sorted(phrase_ch.get(ph, set()))[:3],
+            "prompt": f"Monitor live broadcast coverage, claims, and network framing around {ph}.",
+            "ask_prompt": f"What are live TV channels saying right now about {ph}?",
+        }
+        for ph, cnt in phrase_c.most_common(12) if cnt >= 2
+    ][:4]
 
     return {
         "ingestion_running": ingestion_running,
-        "active_channels_count": int(active_channels_count),
+        "active_channels_count": sum(1 for s in get_catalog_index(session).snaps if s.is_active),
         "recent_pulses_sampled": len(recent_pulses),
-        "spotted_on_air": spotted_on_air,
-        "curated_ideas": curated_ideas,
+        "spotted_on_air": spotted,
+        "curated_ideas": [
+            {"title": "Central bank rates & market stress", "subtitle": "Track rate-cut odds, bond yields, and inflation commentary across business & news TV", "action_type": "spawn_watch", "prompt": "Monitor live coverage for central bank rate decisions, bond yield spikes, recession warnings, or inflation surprises. Capture verbatim quotes, speaker roles, and market sentiment."},
+            {"title": "Energy grid strain & power prices", "subtitle": "Watch regional and national stations for blackout warnings, AI data-center load, or utility spikes", "action_type": "spawn_watch", "prompt": "Watch active TV streams for discussions of electricity grid strain, utility rate hikes, data-center power demand, or outage warnings. Track framing and regional impact."},
+            {"title": "What's leading the airwaves right now?", "subtitle": "Synthesize a quick executive rundown across all recently captured TV transcripts", "action_type": "prompt", "prompt": "Give me a crisp executive summary of the top stories being discussed across all captured live TV transcripts right now."},
+        ],
     }
