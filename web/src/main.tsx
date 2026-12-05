@@ -20,14 +20,16 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <App />
       <Toaster
-        theme="dark"
+        theme="light"
         position="bottom-right"
         toastOptions={{
           style: {
-            background: "#17171c",
-            border: "1px solid rgba(255, 255, 255, 0.09)",
-            color: "#f4f4f5",
+            background: "#ffffff",
+            border: "1px solid #e3e8ec",
+            color: "#1b2024",
             fontSize: "13px",
+            boxShadow: "0 12px 32px rgba(27, 32, 36, 0.08)",
+            borderRadius: "12px",
           },
         }}
       />

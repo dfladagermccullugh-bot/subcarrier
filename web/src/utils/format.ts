@@ -15,29 +15,82 @@ export function formatTimeAgo(iso: string | null | undefined): string {
 export function regimeMeta(b?: BaselineMovement): {
   label: string;
   shortLabel: string;
-  dotClass: string;
-  pillClass: string;
+  dotColor: string;
+  textClass: string;
+  isAnomaly: boolean;
   direction: "up" | "down" | "flat";
 } {
-  if (!b) return { label: "Calibrating", shortLabel: "Calibrating", dotClass: "bg-zinc-600", pillClass: "text-zinc-400 bg-white/[0.04] border-white/[0.07]", direction: "flat" };
+  if (!b) {
+    return {
+      label: "Calibrating",
+      shortLabel: "Calibrating",
+      dotColor: "#c5ced4",
+      textClass: "text-[#59636a]",
+      isAnomaly: false,
+      direction: "flat",
+    };
+  }
   const fc = b.fold_change;
   const map = {
-    breakout: { label: `Breakout · ${fc}× usual`, shortLabel: "Breakout", dotClass: "bg-amber-400", pillClass: "text-amber-200 bg-amber-500/15 border-amber-400/30", direction: "up" as const },
-    surging: { label: `Surging · ${fc}× usual`, shortLabel: "Surging", dotClass: "bg-amber-400", pillClass: "text-amber-200 bg-amber-500/12 border-amber-400/25", direction: "up" as const },
-    elevated: { label: `Elevated · ${fc}× usual`, shortLabel: "Elevated", dotClass: "bg-emerald-400", pillClass: "text-emerald-300 bg-emerald-500/12 border-emerald-400/25", direction: "up" as const },
-    cooling: { label: "Cooling", shortLabel: "Cooling", dotClass: "bg-sky-400", pillClass: "text-sky-300 bg-sky-500/10 border-sky-400/20", direction: "down" as const },
-    steady: { label: "Steady", shortLabel: "Steady", dotClass: "bg-emerald-400/80", pillClass: "text-zinc-300 bg-white/[0.04] border-white/[0.08]", direction: "flat" as const },
-    quiet: { label: "Quiet", shortLabel: "Quiet", dotClass: "bg-zinc-600", pillClass: "text-zinc-400 bg-white/[0.03] border-white/[0.06]", direction: "flat" as const },
+    breakout: {
+      label: `Breakout · ${fc}× usual`,
+      shortLabel: "Breakout",
+      dotColor: "#b45309",
+      textClass: "text-[#b45309] font-semibold",
+      isAnomaly: true,
+      direction: "up" as const,
+    },
+    surging: {
+      label: `Surging · ${fc}× usual`,
+      shortLabel: "Surging",
+      dotColor: "#b45309",
+      textClass: "text-[#b45309] font-semibold",
+      isAnomaly: true,
+      direction: "up" as const,
+    },
+    elevated: {
+      label: `Elevated · ${fc}× usual`,
+      shortLabel: "Elevated",
+      dotColor: "#0b7c76",
+      textClass: "text-[#0b7c76] font-semibold",
+      isAnomaly: true,
+      direction: "up" as const,
+    },
+    cooling: {
+      label: "Cooling",
+      shortLabel: "Cooling",
+      dotColor: "#637381",
+      textClass: "text-[#59636a]",
+      isAnomaly: false,
+      direction: "down" as const,
+    },
+    steady: {
+      label: "Steady",
+      shortLabel: "Steady",
+      dotColor: "#8d98a0",
+      textClass: "text-[#59636a]",
+      isAnomaly: false,
+      direction: "flat" as const,
+    },
+    quiet: {
+      label: "Quiet",
+      shortLabel: "Quiet",
+      dotColor: "#c5ced4",
+      textClass: "text-[#59636a]",
+      isAnomaly: false,
+      direction: "flat" as const,
+    },
   };
   return map[b.regime_state] || map.quiet;
 }
 
 export function sentimentToneLabel(sentiment: string, stance: string): { label: string; cls: string } {
-  const s = (sentiment || "").toLowerCase(), st = (stance || "").toLowerCase();
-  if (st === "supportive") return { label: "Supportive", cls: "text-emerald-300/90" };
-  if (st === "critical") return { label: "Critical", cls: "text-amber-300/90" };
-  if (st === "skeptical") return { label: "Skeptical", cls: "text-amber-200/80" };
-  if (s === "positive") return { label: "Supportive", cls: "text-emerald-300/90" };
-  if (s === "negative" || s === "alarmed") return { label: "Critical", cls: "text-amber-300/90" };
-  return { label: "Neutral", cls: "text-zinc-400" };
+  const s = (sentiment || "").toLowerCase();
+  const st = (stance || "").toLowerCase();
+  if (st === "supportive") return { label: "Supportive", cls: "text-[#0b7c76]" };
+  if (st === "critical") return { label: "Critical", cls: "text-[#b45309]" };
+  if (st === "skeptical") return { label: "Skeptical", cls: "text-[#b45309]" };
+  if (s === "positive") return { label: "Supportive", cls: "text-[#0b7c76]" };
+  if (s === "negative" || s === "alarmed") return { label: "Critical", cls: "text-[#b45309]" };
+  return { label: "Neutral", cls: "text-[#59636a]" };
 }

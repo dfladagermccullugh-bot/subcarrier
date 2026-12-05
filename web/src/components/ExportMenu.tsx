@@ -11,6 +11,7 @@ export function ExportMenu({
   countries,
   languages,
   compact = false,
+  primary = false,
   label = "Export",
   onExportMarkdownDossier,
 }: {
@@ -21,6 +22,7 @@ export function ExportMenu({
   countries?: string;
   languages?: string;
   compact?: boolean;
+  primary?: boolean;
   label?: string;
   onExportMarkdownDossier?: () => void;
 }) {
@@ -55,16 +57,16 @@ export function ExportMenu({
     {
       title: "Time-Series Panel (Denominated)",
       items: [
-        { icon: Database, color: "text-emerald-400", label: "Download Parquet", ext: ".parquet", onClick: () => triggerDownload(panelUrl("parquet")) },
-        { icon: FileSpreadsheet, color: "text-sky-400", label: "Download Tidy CSV", ext: ".csv", onClick: () => triggerDownload(panelUrl("csv")) },
+        { icon: Database, label: "Download Parquet", ext: ".parquet", onClick: () => triggerDownload(panelUrl("parquet")) },
+        { icon: FileSpreadsheet, label: "Download Tidy CSV", ext: ".csv", onClick: () => triggerDownload(panelUrl("csv")) },
       ],
     },
     {
-      title: "Coded Quotes Corpus (NLP / Survey)",
+      title: "Coded Quotes Corpus",
       items: [
-        { icon: Database, color: "text-emerald-400", label: "Quotes Corpus (Parquet)", ext: ".parquet", onClick: () => triggerDownload(quotesUrl("parquet")) },
-        { icon: FileSpreadsheet, color: "text-sky-400", label: "Quotes Corpus (Tidy CSV)", ext: ".csv", onClick: () => triggerDownload(quotesUrl("csv")) },
-        { icon: Code2, color: "text-zinc-400", label: "Streaming NDJSON", ext: ".ndjson", onClick: () => triggerDownload(quotesUrl("ndjson")) },
+        { icon: Database, label: "Quotes Corpus (Parquet)", ext: ".parquet", onClick: () => triggerDownload(quotesUrl("parquet")) },
+        { icon: FileSpreadsheet, label: "Quotes Corpus (Tidy CSV)", ext: ".csv", onClick: () => triggerDownload(quotesUrl("csv")) },
+        { icon: Code2, label: "Streaming NDJSON", ext: ".ndjson", onClick: () => triggerDownload(quotesUrl("ndjson")) },
       ],
     },
     {
@@ -72,7 +74,6 @@ export function ExportMenu({
       items: [
         {
           icon: Copy,
-          color: "text-zinc-400",
           label: "Copy Python (Polars) Loader",
           onClick: () =>
             copyText(
@@ -82,7 +83,6 @@ export function ExportMenu({
         },
         {
           icon: Copy,
-          color: "text-zinc-400",
           label: "Copy R (arrow) Loader",
           onClick: () =>
             copyText(
@@ -92,7 +92,6 @@ export function ExportMenu({
         },
         {
           icon: Radio,
-          color: "text-emerald-400",
           label: "Copy Live SSE Stream URL",
           onClick: () =>
             copyText(
@@ -100,39 +99,38 @@ export function ExportMenu({
               "Copied live resumable SSE stream URL"
             ),
         },
-        { icon: FileText, color: "text-zinc-400", label: "Download Variable Codebook", ext: ".json", onClick: downloadCodebook },
+        { icon: FileText, label: "Download Variable Codebook", ext: ".json", onClick: downloadCodebook },
         ...(onExportMarkdownDossier
-          ? [{ icon: FileText, color: "text-amber-300", label: "Executive Brief Dossier", ext: ".md", onClick: onExportMarkdownDossier }]
+          ? [{ icon: FileText, label: "Executive Brief Dossier", ext: ".md", onClick: onExportMarkdownDossier }]
           : []),
       ],
     },
   ];
 
+  const triggerCls = compact
+    ? "pressable inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#59636a] hover:bg-[#edf1f3] hover:text-[#1b2024] cursor-pointer"
+    : primary
+      ? "pressable inline-flex h-10 items-center gap-2 rounded-lg bg-[#0b7c76] px-4 type-meta font-semibold text-white hover:bg-[#086560] cursor-pointer"
+      : "pressable inline-flex h-10 items-center gap-2 rounded-lg border border-[#c5ced4] bg-white px-4 type-meta text-[#1b2024] hover:bg-[#edf1f3] hover:border-[#8d98a0] cursor-pointer";
+
   return (
     <Popover.Root>
-      <Popover.Trigger
-        onClick={(e) => e.stopPropagation()}
-        title="Export statistical datasets & live streams"
-        className={
-          compact
-            ? "inline-flex items-center justify-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/[0.07] hover:text-white"
-            : "inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/[0.18] hover:bg-white/[0.08] hover:text-white"
-        }
-      >
-        <Download className="h-3.5 w-3.5" />
+      <Popover.Trigger onClick={(e) => e.stopPropagation()} title="Export statistical datasets & live streams" className={triggerCls}>
+        <Download className="h-4 w-4" aria-hidden="true" />
         {!compact && <span>{label}</span>}
       </Popover.Trigger>
 
       <Popover.Portal>
-        <Popover.Positioner sideOffset={6} align="end" className="z-50">
+        <Popover.Positioner sideOffset={8} align="end" className="z-50">
           <Popover.Popup
             onClick={(e) => e.stopPropagation()}
-            className="w-72 rounded-2xl border border-white/[0.11] bg-[#17171d] p-1.5 text-xs text-zinc-200 shadow-2xl shadow-black/80 outline-none"
+            style={{ boxShadow: "var(--shadow-overlay)" }}
+            className="w-80 rounded-xl border border-[#e3e8ec] bg-white p-2 type-meta text-[#1b2024] outline-none"
           >
             {sections.map((sec, sIdx) => (
               <div key={sec.title}>
-                {sIdx > 0 && <div className="my-1 border-t border-white/[0.06]" />}
-                <div className="px-2.5 py-1.5 text-[11px] font-medium text-zinc-500">{sec.title}</div>
+                {sIdx > 0 && <div className="my-2 border-t border-[#e3e8ec]" />}
+                <div className="px-3 py-2 type-meta font-semibold text-[#59636a]">{sec.title}</div>
                 {sec.items.map((it) => {
                   const Icon = it.icon;
                   return (
@@ -140,13 +138,13 @@ export function ExportMenu({
                       key={it.label}
                       type="button"
                       onClick={it.onClick}
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition hover:bg-white/[0.07]"
+                      className="pressable flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[#1b2024] hover:bg-[#f6f8f9] cursor-pointer"
                     >
                       <span className="flex items-center gap-2">
-                        <Icon className={`h-3.5 w-3.5 ${it.color}`} />
+                        <Icon className="h-4 w-4 text-[#0b7c76]" aria-hidden="true" />
                         <span>{it.label}</span>
                       </span>
-                      {it.ext && <span className="font-mono text-[10px] text-zinc-500">{it.ext}</span>}
+                      {it.ext && <span className="type-mono text-[#59636a]">{it.ext}</span>}
                     </button>
                   );
                 })}

@@ -111,6 +111,17 @@ export interface ExploreTimelinePoint {
   index_0_100: number; supportive_n: number; neutral_n: number; critical_n: number; net_stance_score: number;
 }
 
+export interface ExploreQuote {
+  id: number; channel_name: string; country: string; lang_src?: string;
+  quote: string; quote_src?: string | null; stance: string; sentiment: string;
+  audio_url: string | null; created_at: string | null;
+}
+
+export interface LivePulseEvent {
+  channel_name: string; country: string; lang_src: string; text_en: string;
+  audio_url?: string | null; created_at?: string | null;
+}
+
 export interface ExploreSeries {
   id: string; query: string; label: string; kind: "watch" | "term"; watch_status: string | null;
   color: string; total_hits: number; average_share_pct: number; average_index: number;
@@ -119,7 +130,7 @@ export interface ExploreSeries {
   countries: { country: string; hits: number }[];
   outlets: { channel_id: string; channel_name: string; country: string; hits: number; relative_bar_pct: number; net_stance_score: number }[];
   rising_angles: { id: string; title: string; hit_count: number; channel_diversity: number; first_seen_channel: string; pickup_lag_min: number | null; velocity_score: number; badge: string }[];
-  sample_quotes: { id: number; channel_name: string; country: string; quote: string; stance: string; sentiment: string; audio_url: string | null; created_at: string | null }[];
+  sample_quotes: ExploreQuote[];
   timeline: ExploreTimelinePoint[];
 }
 

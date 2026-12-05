@@ -13,7 +13,7 @@ from ..storage.catalog import compile_scope_matcher
 from ..storage.models import HourlyChannelRollup, HourlyMissionRollup, Mission, SignalCluster, SignalHit, TranscriptPulse, as_utc, utcnow
 from ..storage.search import get_hot_pulse_cache, hybrid_search_pulses
 
-SERIES_PALETTE = ["#3b82f6", "#ef4444", "#f59e0b", "#10b981", "#a855f7"]
+SERIES_PALETTE = ["#0fa89f", "#2a333a", "#637381", "#b45309", "#4e5d6c"]
 _NEG_LEX = frozenset({"crisis", "threat", "retaliation", "violation", "guilty", "fraud", "ban", "warning", "inflation", "collapse", "attack", "oppose", "pushback", "concern", "fear", "sanctions", "lawsuit", "shortage", "blackout", "fail", "critical", "worse", "recession"})
 _POS_LEX = frozenset({"support", "growth", "agreement", "truce", "solution", "relief", "progress", "approve", "opportunity", "investment", "recovery", "boost", "success", "benefit", "reform"})
 _PROPER_RE = re.compile(r"\b([A-Z][a-zA-Z0-9\-]+(?:\s+[A-Z][a-zA-Z0-9\-]+){0,2})\b")
@@ -150,8 +150,19 @@ def explore_and_compare_signals_sync(
                             poles_by_b[b][pk] += mp[pk]; poles_tot[pk] += mp[pk]
 
             quotes = [
-                {"id": (hd := h.to_dict())["id"], "channel_name": hd["channel_name"], "country": hd["country"], "quote": hd["verified_quote"], "stance": hd["stance"], "sentiment": hd["sentiment"], "audio_url": hd["audio_url"], "created_at": hd["created_at"]}
-                for h in hit_rows[:12]
+                {
+                    "id": (hd := h.to_dict())["id"],
+                    "channel_name": hd["channel_name"],
+                    "country": hd["country"],
+                    "lang_src": hd["lang_src"],
+                    "quote": hd["verified_quote"],
+                    "quote_src": hd.get("quote_src"),
+                    "stance": hd["stance"],
+                    "sentiment": hd["sentiment"],
+                    "audio_url": hd["audio_url"],
+                    "created_at": h.broadcast_at.isoformat(),
+                }
+                for h in hit_rows[:40]
             ]
             hits_by_cl: dict[str, list[SignalHit]] = defaultdict(list)
             for h in hit_rows:
@@ -183,8 +194,19 @@ def explore_and_compare_signals_sync(
                 ce = ch_stats.setdefault(cname, {"channel_id": mp.get("channel_id") or "", "channel_name": cname, "country": mp.get("country") or "GL", "hits": 0, "supportive": 0, "neutral": 0, "critical": 0})
                 ce["hits"] += 1; ce[pole] += 1
                 if mp.get("country"): cty_c[mp["country"]] += 1
-                if len(quotes) < 10:
-                    quotes.append({"id": mp["id"], "channel_name": cname, "country": mp.get("country") or "GL", "quote": (mp.get("text_en") or "")[:240], "stance": "neutral_reporting" if pole == "neutral" else pole, "sentiment": pole, "audio_url": mp.get("audio_url"), "created_at": mp.get("created_at")})
+                if len(quotes) < 24:
+                    quotes.append({
+                        "id": mp["id"],
+                        "channel_name": cname,
+                        "country": mp.get("country") or "GL",
+                        "lang_src": mp.get("lang_src") or "en",
+                        "quote": (mp.get("text_en") or "")[:240],
+                        "quote_src": mp.get("text_src") if (mp.get("lang_src") or "en") != "en" else None,
+                        "stance": "neutral_reporting" if pole == "neutral" else pole,
+                        "sentiment": pole,
+                        "audio_url": mp.get("audio_url"),
+                        "created_at": mp.get("created_at"),
+                    })
                 for pm in _PROPER_RE.finditer(mp.get("text_en") or ""):
                     if len(cand := pm.group(1).strip()) >= 4 and cand.lower() != q_raw.lower():
                         co_ph[cand] += 1; ph_ch.setdefault(cand, cname)
@@ -216,7 +238,7 @@ def explore_and_compare_signals_sync(
             "stance_breakdown": dict(poles_tot),
             "countries": [{"country": c, "hits": n} for c, n in cty_c.most_common(10)],
             "outlets": [{"channel_id": o["channel_id"], "channel_name": o["channel_name"], "country": o["country"], "hits": o["hits"], "relative_bar_pct": round(100.0 * o["hits"] / max_oh, 1), "net_stance_score": compute_net_stance(o["supportive"], o["neutral"], o["critical"])} for o in sorted_o[:15]],
-            "rising_angles": angles[:12], "sample_quotes": quotes[:8], "timeline": points,
+            "rising_angles": angles[:12], "sample_quotes": quotes[:24], "timeline": points,
         })
 
     denom_peak = global_peak_share if global_peak_share > 0 else 1.0

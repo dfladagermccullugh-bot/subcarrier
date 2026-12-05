@@ -30,6 +30,13 @@ web/node_modules/
 web/dist/
 web/.vite/
 
+# Local coding-agent & Impeccable runtime artifacts
+.opencode/
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

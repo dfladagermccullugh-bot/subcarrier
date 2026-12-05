@@ -1,21 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#16161d" />
-      <stop offset="100%" stop-color="#09090b" />
-    </linearGradient>
-    <linearGradient id="pulse" x1="35" y1="19" x2="56" y2="45" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#34d399" />
-      <stop offset="100%" stop-color="#6ee7b7" />
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#27272a" stroke-width="2" />
-  <path d="M9.5 20 C12 16, 14.5 24, 17 20 C19.5 16, 21 22, 23 20" stroke="#71717a" stroke-opacity="0.65" stroke-width="2.2" stroke-linecap="round" />
-  <path d="M8.5 32 C11.5 26.5, 14.5 37.5, 17.5 32 C19.5 28.5, 21.5 34, 23 32" stroke="#a1a1aa" stroke-opacity="0.85" stroke-width="2.2" stroke-linecap="round" />
-  <path d="M9.5 44 C12 48, 14.5 40, 17 44 C19.5 48, 21 42, 23 44" stroke="#71717a" stroke-opacity="0.65" stroke-width="2.2" stroke-linecap="round" />
-  <line x1="26.5" y1="14" x2="26.5" y2="50" stroke="#52525b" stroke-width="2.5" stroke-linecap="round" />
-  <line x1="31.5" y1="18" x2="31.5" y2="46" stroke="#10b981" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round" />
-  <line x1="36.5" y1="20" x2="36.5" y2="26.5" stroke="#10b981" stroke-opacity="0.95" stroke-width="2.6" stroke-linecap="round" />
-  <line x1="36.5" y1="37.5" x2="36.5" y2="44" stroke="#10b981" stroke-opacity="0.95" stroke-width="2.6" stroke-linecap="round" />
-  <path d="M35.5 32 L39.5 32 L43 19 L47 45 L50.5 27.5 L53 32 L55.5 32" stroke="url(#pulse)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#ffffff" stroke="#e3e8ec" stroke-width="2" />
+  <path d="M12 41 H19 C23 41, 25 23, 29 23 C33 23, 35 41, 39 41 H43 C46 41, 47.5 18, 50.5 18 C53.5 18, 54 41, 56 41" stroke="#12b3aa" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+  <line x1="12" y1="46" x2="22" y2="46" stroke="#1b2024" stroke-width="3.5" stroke-linecap="round" />
+  <line x1="26" y1="46" x2="36" y2="46" stroke="#1b2024" stroke-width="3.5" stroke-linecap="round" />
+  <line x1="45" y1="46" x2="54" y2="46" stroke="#1b2024" stroke-width="3.5" stroke-linecap="round" />
 </svg>

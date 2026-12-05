@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-04T00:00:00Z",
+  "title": "Design System: Subcarrier",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Signal Teal",
+        "canonical": "oklch(52% 0.095 186)",
+        "tonalRamp": ["#063b38", "#08524e", "#086560", "#0b7c76", "#0f9c94", "#12b3aa", "#6fe0d8", "#e8f8f7"]
+      },
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Gallery White",
+        "canonical": "oklch(100% 0 0)",
+        "tonalRamp": ["#1b2024", "#40494f", "#59636a", "#8d98a0", "#c5ced4", "#e3e8ec", "#f6f8f9", "#ffffff"]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Architectural Graphite",
+        "canonical": "oklch(24% 0.01 235)",
+        "tonalRamp": ["#111518", "#1b2024", "#2a333a", "#40494f", "#59636a", "#8d98a0", "#cbd3d8", "#f6f8f9"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Home hero headline only (31px, 1.25^3)." },
+      "headline": { "displayName": "Headline", "purpose": "Single page title on Watches & Explore (25px, 1.25^2)." },
+      "title": { "displayName": "Title", "purpose": "Section subheadings and drawer/sheet headers (20px, 1.25^1)." },
+      "body": { "displayName": "Body", "purpose": "Primary prose, quotes, inputs, and table rows (16px base)." },
+      "meta": { "displayName": "Meta", "purpose": "Controls, timestamps, headers, axis ticks (13px floor)." },
+      "mono": { "displayName": "Telemetry Mono", "purpose": "Tabular numeric metrics, percentages, durations, timestamps (13px)." }
+    },
+    "shadows": [
+      { "name": "overlay", "value": "0 12px 32px rgba(27, 32, 36, 0.08)", "purpose": "Floating popovers, modals, command palette, and drawers only." }
+    ],
+    "motion": [
+      { "name": "press-ease", "value": "150ms cubic-bezier(0.22, 1, 0.36, 1)", "purpose": "Single subtle button press and state transition across interactive controls." }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single high-affordance filled Signal Teal CTA per view with 150ms ease-out press.",
+      "html": "<button class=\"ds-btn-primary\">Explore</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; height: 40px; padding: 8px 16px; border: 0; border-radius: 8px; background: var(--color-accent, #0b7c76); color: #ffffff; font: 500 13px/1.45 \"IBM Plex Sans\", sans-serif; cursor: pointer; transition: background-color 150ms ease-out, transform 150ms ease-out; } .ds-btn-primary:hover { background: var(--color-accent-hover, #086560); } .ds-btn-primary:active { transform: scale(0.98); } .ds-btn-primary:focus-visible { outline: 2px solid #0b7c76; outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Quiet neutral graphite-bordered control for secondary workspace actions.",
+      "html": "<button class=\"ds-btn-secondary\">Export</button>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; height: 40px; padding: 8px 16px; border: 1px solid var(--color-border-strong, #c5ced4); border-radius: 8px; background: #ffffff; color: #1b2024; font: 500 13px/1.45 \"IBM Plex Sans\", sans-serif; cursor: pointer; transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out; } .ds-btn-secondary:hover { background: #edf1f3; border-color: #9aa6ae; } .ds-btn-secondary:active { transform: scale(0.98); } .ds-btn-secondary:focus-visible { outline: 2px solid #0b7c76; outline-offset: 2px; }"
+    },
+    {
+      "name": "Field & Select",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Flat 8px-radius input/select control on gallery white with crisp border and teal focus ring.",
+      "html": "<input class=\"ds-input\" placeholder=\"Search live broadcasts...\" />",
+      "css": ".ds-input { height: 40px; padding: 8px 16px; border: 1px solid #c5ced4; border-radius: 8px; background: #ffffff; color: #1b2024; font: 400 16px/1.55 \"IBM Plex Sans\", sans-serif; transition: border-color 150ms ease-out; } .ds-input::placeholder { color: #59636a; } .ds-input:focus { outline: 2px solid #0b7c76; outline-offset: 1px; border-color: #0b7c76; }"
+    },
+    {
+      "name": "Top Navigation",
+      "kind": "nav",
+      "description": "Flat 64px navigation rail with 2px Signal Teal active underline.",
+      "html": "<nav class=\"ds-nav\"><a class=\"ds-nav-item ds-nav-active\">Home</a><a class=\"ds-nav-item\">Watches</a><a class=\"ds-nav-item\">Explore</a></nav>",
+      "css": ".ds-nav { display: flex; gap: 24px; height: 64px; align-items: center; border-bottom: 1px solid #e3e8ec; padding: 0 32px; background: #ffffff; } .ds-nav-item { position: relative; display: flex; align-items: center; height: 64px; font: 500 13px/1.45 \"IBM Plex Sans\", sans-serif; color: #59636a; cursor: pointer; } .ds-nav-active { color: #1b2024; font-weight: 600; } .ds-nav-active::after { content: \"\"; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #0b7c76; }"
+    },
+    {
+      "name": "Audio Proof Player",
+      "kind": "custom",
+      "description": "Inline micro-player with optically centered play triangle, hairline scrubber, and tabular duration.",
+      "html": "<button class=\"ds-audio\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 12 12\" style=\"transform:translateX(1px)\"><path d=\"M3 2l7 4-7 4V2z\" fill=\"currentColor\"/></svg><span>0:13</span></button>",
+      "css": ".ds-audio { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border: 1px solid #c5ced4; border-radius: 8px; background: #ffffff; color: #1b2024; font: 500 13px/1 \"IBM Plex Mono\", monospace; font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out; } .ds-audio:hover { background: #e8f8f7; border-color: #0b7c76; color: #0b7c76; } .ds-audio:active { transform: scale(0.98); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Signal Baseline",
+    "overview": "Subcarrier is designed as a calm, daylight broadcast-telemetry instrument inspired by Swiss editorial layouts and smooth signal waveforms riding over solid architectural graphite baselines. Vast white space (#ffffff) replaces dark-mode developer clutter so live speech volume, stance shifts, and playable verbatim quotes command attention effortlessly.",
+    "keyCharacteristics": [
+      "Pure gallery-white canvas paired with cool architectural graphite ink (>= 5.8:1 contrast everywhere).",
+      "Single turquoise/signal-teal action accent reserved exclusively for primary CTAs, active navigation, and live waveforms.",
+      "Strict 8-point spatial grid (8 / 16 / 24 / 32 / 48 / 64px) and 5-size 1.25 Major Third type scale (13px to 31px, zero micro-text).",
+      "Flat surfaces at rest with crisp monotone-cubic waveforms, inline audio scrubbers, purposeful empty states, and content-shaped skeleton screens."
+    ],
+    "rules": [
+      { "name": "The One-Action Accent Rule", "body": "Only one primary filled Signal Teal button appears per workspace view; secondary controls, filters, and inactive rows stay strictly neutral graphite so the user's eye lands on the primary action immediately.", "section": "colors" },
+      { "name": "The Data-vs-Chrome Separation Rule", "body": "Multi-series chart lines and 3-pole stance bars appear strictly inside data visualizations and never leak into chrome buttons or decorative badges.", "section": "colors" },
+      { "name": "The 5:1 Floor Rule", "body": "Every readable text string—including axis ticks, placeholders, and timestamps—must hold at least 5:1 WCAG AA contrast against its surface.", "section": "colors" },
+      { "name": "The Five-Size Scale Rule", "body": "Every text element uses one of the five Major Third (1.25x) steps (13 / 16 / 20 / 25 / 31px). Zero 10px, 11px, or 12px micro-labels anywhere in the app.", "section": "typography" },
+      { "name": "The Restraint Rule", "body": "Every component removes decorative effects—no nested bordered cards, no backdrop-blur on static headers, no gradient-filled sparklines, and no pulsing status dots.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do preserve 48px-64px vertical breathing room between sections and keep all padding/margins on multiples of 8px.",
+      "Do reserve Signal Teal fills (#0b7c76) strictly for the one primary action per view and active selection indicators.",
+      "Do align triangular play icons optically (+1px right), right-align numeric table columns with tabular-nums, and lock chart Average bars to the exact y=0 axis baseline.",
+      "Do use monotone-cubic SVG interpolation so broadcast attention curves never overshoot [0, 100].",
+      "Do provide a structured empty state with one action and a geometry-matched skeleton for every async view."
+    ],
+    "donts": [
+      "Don't nest bordered cards inside bordered cards; use whitespace and single 1px horizontal hairlines instead.",
+      "Don't use any font size below 13px (0.8125rem) or any text color below 5:1 contrast against its background.",
+      "Don't place bright aqua (#12b3aa) text directly on white surfaces, or use decorative pulsing dots, bounce easing, gradient sparklines, or backdrop-blur on static bars.",
+      "Don't add kickers/eyebrow chips above headings or repeat identical Export buttons across the same viewport."
+    ]
+  }
+}
