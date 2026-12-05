@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..core.invariants import classify_pole
-from .models import Channel, HourlyChannelRollup, HourlyMissionRollup, SignalHit, TranscriptPulse, as_utc, db_session, get_engine, run_db, utcnow
+from .models import Channel, HourlyChannelRollup, HourlyMissionRollup, PendingTriage, SignalHit, TranscriptPulse, as_utc, db_session, get_engine, run_db, utcnow
 from .search import invalidate_vector_cache
 
 logger = logging.getLogger(__name__)
@@ -60,11 +60,17 @@ def record_mission_hit_rollup(
         setattr(row, attr, json.dumps(c))
 
 
-def backfill_hourly_rollups_sync(session: Session) -> dict[str, int]:
+def backfill_hourly_rollups_sync(session: Session, extra_pulse_hours: Optional[set[datetime]] = None) -> dict[str, int]:
     max_ch = session.query(func.max(HourlyChannelRollup.bucket_hour)).scalar()
     ch_since = (_to_utc_hour(max_ch) - timedelta(hours=2)) if max_ch else None
     pq = session.query(TranscriptPulse.created_at, TranscriptPulse.channel_id, TranscriptPulse.country, TranscriptPulse.lang_src, TranscriptPulse.duration_sec)
-    pulses = (pq.filter(TranscriptPulse.created_at >= ch_since) if ch_since else pq).all()
+    if ch_since and extra_pulse_hours:
+        oldest_extra = min(extra_pulse_hours)
+        scan_since = min(ch_since, oldest_extra)
+        raw_pulses = pq.filter(TranscriptPulse.created_at >= scan_since).all()
+        pulses = [r for r in raw_pulses if as_utc(r[0]) >= ch_since or _to_utc_hour(r[0]) in extra_pulse_hours]
+    else:
+        pulses = (pq.filter(TranscriptPulse.created_at >= ch_since) if ch_since else pq).all()
 
     added_ch = 0
     if pulses:
@@ -76,8 +82,11 @@ def backfill_hourly_rollups_sync(session: Session) -> dict[str, int]:
             rec["n"] += 1
             rec["dur"] += float(dur or 0.0)
 
-        ex_q = session.query(HourlyChannelRollup)
-        ex_ch = {(_to_utc_hour(r.bucket_hour), r.channel_id, (r.lang_src or "en").lower()): r for r in (ex_q.filter(HourlyChannelRollup.bucket_hour >= ch_since) if ch_since else ex_q).all()}
+        ch_hours = {bh for bh, _, _ in grouped_ch}
+        ex_ch = {
+            (_to_utc_hour(r.bucket_hour), r.channel_id, (r.lang_src or "en").lower()): r
+            for r in session.query(HourlyChannelRollup).filter(HourlyChannelRollup.bucket_hour.in_(ch_hours)).all()
+        }
         for (bh, cid, ln), rec in grouped_ch.items():
             cur = ex_ch.get((bh, cid, ln))
             if cur is None:
@@ -89,15 +98,29 @@ def backfill_hourly_rollups_sync(session: Session) -> dict[str, int]:
     max_msn = session.query(func.max(HourlyMissionRollup.bucket_hour)).scalar()
     msn_since = (_to_utc_hour(max_msn) - timedelta(hours=2)) if max_msn else None
     hq = session.query(SignalHit)
-    hits = (hq.filter(SignalHit.created_at >= msn_since) if msn_since else hq).all()
+    hits = (hq.filter((SignalHit.pulse_created_at >= msn_since) | (SignalHit.created_at >= msn_since)) if msn_since else hq).all()
 
     added_msn = 0
     if hits:
         grouped_msn: dict[tuple[datetime, str], list[SignalHit]] = defaultdict(list)
         for h in hits:
             grouped_msn[(_to_utc_hour(h.broadcast_at), h.mission_id)].append(h)
-        mq = session.query(HourlyMissionRollup)
-        ex_msn = {(_to_utc_hour(r.bucket_hour), r.mission_id): r for r in (mq.filter(HourlyMissionRollup.bucket_hour >= msn_since) if msn_since else mq).all()}
+        msn_hours = {bh for bh, _ in grouped_msn}
+        if msn_since is not None and min(msn_hours) < msn_since:
+            # Reload complete hit sets for any older backdated bucket hours so counts remain exact
+            min_bh = min(msn_hours)
+            all_affected = session.query(SignalHit).filter(
+                (SignalHit.pulse_created_at >= min_bh) | (SignalHit.created_at >= min_bh)
+            ).all()
+            grouped_msn = defaultdict(list)
+            for h in all_affected:
+                bh = _to_utc_hour(h.broadcast_at)
+                if bh in msn_hours:
+                    grouped_msn[(bh, h.mission_id)].append(h)
+        ex_msn = {
+            (_to_utc_hour(r.bucket_hour), r.mission_id): r
+            for r in session.query(HourlyMissionRollup).filter(HourlyMissionRollup.bucket_hour.in_(msn_hours)).all()
+        }
         for (bh, mid), h_list in grouped_msn.items():
             cur = ex_msn.get((bh, mid))
             if cur is not None and int(cur.hit_count or 0) >= len(h_list) and cur.pole_counts_json not in ("", "{}"):
@@ -149,16 +172,33 @@ def run_retention_cycle_sync(db_path: Optional[Path] = None, audit_retention_hou
 
     pruned = 0
     with db_session(engine) as session:
-        rollup_res = backfill_hourly_rollups_sync(session)
         protected = session.query(SignalHit.pulse_id).distinct()
+        pending_protected = session.query(PendingTriage.pulse_id).filter(PendingTriage.status.in_(("pending", "processing"))).distinct()
+        prunable_ts = [
+            _to_utc_hour(r[0])
+            for r in session.query(TranscriptPulse.created_at)
+            .filter(TranscriptPulse.created_at < cutoff, ~TranscriptPulse.id.in_(protected), ~TranscriptPulse.id.in_(pending_protected))
+            .all()
+        ]
+        rollup_res = backfill_hourly_rollups_sync(session, extra_pulse_hours=set(prunable_ts) or None)
         while True:
-            old_ids = [int(r[0]) for r in session.query(TranscriptPulse.id).filter(TranscriptPulse.created_at < cutoff, ~TranscriptPulse.id.in_(protected)).limit(batch_size).all()]
+            old_ids = [
+                int(r[0])
+                for r in session.query(TranscriptPulse.id)
+                .filter(TranscriptPulse.created_at < cutoff, ~TranscriptPulse.id.in_(protected), ~TranscriptPulse.id.in_(pending_protected))
+                .limit(batch_size)
+                .all()
+            ]
             if not old_ids:
                 break
             pruned += int(session.query(TranscriptPulse).filter(TranscriptPulse.id.in_(old_ids)).delete(synchronize_session=False) or 0)
             session.commit()
             if len(old_ids) < batch_size:
                 break
+        # Prune terminal failed triage inbox rows older than 24h so the inbox stays lean
+        failed_cutoff = now - timedelta(hours=24)
+        session.query(PendingTriage).filter(PendingTriage.status == "failed", PendingTriage.updated_at < failed_cutoff).delete(synchronize_session=False)
+        session.commit()
         if pruned > 0:
             invalidate_vector_cache(str(engine.url))
         rem_p = int(session.query(func.count(TranscriptPulse.id)).scalar() or 0)

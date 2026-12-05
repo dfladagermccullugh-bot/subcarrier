@@ -15,10 +15,13 @@ from src.analytics.compare import explore_and_compare_signals_sync
 from src.analytics.exports import serialize_panel_export
 from src.api.protocols import stream_resumable_sse
 from src.core.invariants import (
+    asr_latency_penalty,
+    asr_quality_score,
     bounded_airtime_share_pct,
     classify_pole,
     compute_net_stance,
     jensen_shannon_divergence_3pole,
+    wilson_lower_bound,
 )
 from src.ingestion.vad_chunker import (
     BYTES_PER_SAMPLE,
@@ -379,3 +382,31 @@ def test_prop_sse_resumable_cursor_monotonicity(cursor_idx: int) -> None:
             s.close()
             eng.dispose()
             cfg_mod._SETTINGS = orig_cfg
+
+
+# P15: ASR Scoreboard Wilson Lower Bound & Quality Score Properties
+@_PROP_SETTINGS
+@given(
+    n=st.integers(min_value=0, max_value=5000),
+    k_frac=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    p95_ms=st.floats(min_value=-50.0, max_value=40000.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_wilson_lower_bound_and_asr_quality_score(n: int, k_frac: float, p95_ms: float) -> None:
+    k = int(round(n * k_frac))
+    lb = wilson_lower_bound(k, n)
+    assert 0.0 <= lb <= 1.0
+    if n == 0:
+        assert lb == 0.0
+        assert asr_quality_score(k, n, p95_ms) == 0.0
+    else:
+        assert lb <= (k / n) + 1e-9
+        if k < n:
+            assert wilson_lower_bound(k + 1, n) >= lb - 1e-12
+        # Sample-size honesty: 100% success over more calls raises the lower bound
+        assert wilson_lower_bound(n + 1, n + 1) >= wilson_lower_bound(n, n) - 1e-12
+
+    pen = asr_latency_penalty(p95_ms)
+    assert 0.0 <= pen <= 10.0
+    q = asr_quality_score(k, n, p95_ms)
+    assert 0.0 <= q <= 100.0
+    assert asr_quality_score(k, n, max(0.0, p95_ms) + 2000.0) <= q + 1e-9

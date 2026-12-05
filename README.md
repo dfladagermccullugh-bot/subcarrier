@@ -48,7 +48,7 @@ Live HLS Streams (6,300+ global channels · reusable Channel Buckets)
   ├─ 3. Three-Gate Standing-Query Engine (src/agents/, src/storage/)
   │     ├─ Gate 1 (~0.08 ms): Coherent CatalogIndex + PulseHotCache proximity match
   │     │                     + contiguous float32 BLAS exemplar cosine recall
-  │     ├─ Gate 1.5:          Optional fast candidate classifier (typesafe/jev-1.13)
+  │     ├─ Gate 1.5:          Optional fast candidate classifier (typesafe/jev-1.14)
   │     ├─ Gate 2:            Batched strict-JSON LLM triage + focus-clip quote grounding
   │     └─ Gate 3:            Story-arc clustering (first-mover lag) + 24h EWMA baseline
   │                           regime detection (z-score, fold change, JS tone divergence)

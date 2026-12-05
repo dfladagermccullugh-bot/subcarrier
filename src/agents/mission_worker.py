@@ -18,7 +18,7 @@ from ..core.bus import EventBus, get_event_bus
 from ..ingestion.vad_chunker import promote_hit_clip
 from ..storage.catalog import ScopeMatcher, compile_scope_matcher
 from ..storage.models import (
-    Channel, HourlyMissionRollup, Mission, SignalAlert, SignalCluster, SignalHit,
+    Channel, HourlyMissionRollup, Mission, PendingTriage, SignalAlert, SignalCluster, SignalHit,
     StreamBasket, TranscriptPulse, as_utc, db_call, db_session, get_engine, run_db, utcnow,
 )
 from ..storage.retention import record_mission_hit_rollup
@@ -27,7 +27,12 @@ from ..storage.search import (
     compile_inmem_matcher, cosine_similarity_max, fold_unicode_token,
     get_hot_pulse_cache, match_hot_pulse_in_memory, peek_hot_pulse_cache, unpack_vectors,
 )
-from .baseline import compute_mission_baseline_movement, detect_regime_alerts_sync, dispatch_outbound_alert_webhook
+from .baseline import (
+    compute_mission_baseline_movement,
+    deliver_alert_outbox_item,
+    detect_regime_alerts_sync,
+    flush_pending_alert_webhooks,
+)
 from .embeddings import EmbeddingClient
 from .guardrails import jaccard_token_similarity, sanitize_for_prompt, verify_anchor_quote
 from .openrouter_utils import build_chat_payload, jev_decide_candidate, strict_json_schema
@@ -149,12 +154,13 @@ class MissionEngine:
         self.embedder = embedder or EmbeddingClient(self.settings)
         self.live_channel_checker = live_channel_checker
         self._http = httpx.AsyncClient(timeout=35.0)
-        self._triage_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue(maxsize=2000)
-        self._queued_pairs: set[tuple[int, str]] = set()
+        self._triage_wake: Optional[asyncio.Event] = None
+        self._batch_coalesce_sec: float = 2.0
         self._channel_pulse_events: dict[str, asyncio.Event] = {}
         self._gate1_counts: dict[str, dict[str, int]] = {}
         self._running = False
         self._worker_task: Optional[asyncio.Task] = None
+        self._outbox_task: Optional[asyncio.Task] = None
         self._brief_locks: dict[str, asyncio.Lock] = {}
         self.bus.on("pulse", self._on_pulse_event)
 
@@ -166,20 +172,26 @@ class MissionEngine:
             return
         if self._http.is_closed:
             self._http = httpx.AsyncClient(timeout=35.0)
-        self._triage_queue = asyncio.Queue(maxsize=2000)
-        self._queued_pairs.clear(); self._brief_locks.clear()
+        self._triage_wake = asyncio.Event()
+        self._brief_locks.clear()
+        pending_n = await run_db(self._recover_pending_triage_sync)
+        if pending_n > 0:
+            self._triage_wake.set()
         self._running = True
         self._worker_task = asyncio.create_task(self._triage_batch_loop(), name="mission-triage-worker")
+        self._outbox_task = asyncio.create_task(self._outbox_retry_loop(), name="alert-outbox-worker")
 
     async def stop(self) -> None:
         self._running = False
-        if self._worker_task:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_task = None
+        for attr in ("_worker_task", "_outbox_task"):
+            task = getattr(self, attr, None)
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, attr, None)
         await self._http.aclose()
 
     async def compile_and_create_mission(self, objective_prompt: str, title: Optional[str] = None, channel_scope: Optional[dict[str, Any]] = None, retroactive_minutes: int = 90) -> dict[str, Any]:
@@ -283,35 +295,149 @@ class MissionEngine:
             cold_hp = HotPulse(int(p.id), p.channel_id or "", (p.country or "").upper(), (p.lang_src or "en").lower(), as_utc(p.created_at), as_utc(p.created_at).timestamp(), p.text_en or "", unp[0] if unp is not None else None, cols, frozenset(folded), frozenset(t[:4] for t in folded if len(t) >= 4), {})
             return self._score_pulse(tbl, cold_hp, lambda: ((r := session.query(TranscriptPulse.text_en).filter(TranscriptPulse.channel_id == p.channel_id, TranscriptPulse.id < pulse_id, TranscriptPulse.created_at >= as_utc(p.created_at) - timedelta(seconds=35)).order_by(TranscriptPulse.id.desc()).first()) and r[0]) or "", only_mission_id)
 
+    def _enqueue_pending_triage_sync(self, pairs: list[tuple[int, str]]) -> int:
+        if not pairs:
+            return 0
+        now = utcnow()
+        added = 0
+        with db_session(get_engine()) as s:
+            for pid, mid in dict.fromkeys(pairs):
+                if s.query(SignalHit.id).filter(SignalHit.pulse_id == pid, SignalHit.mission_id == mid).first():
+                    continue
+                if s.query(PendingTriage.id).filter(PendingTriage.pulse_id == pid, PendingTriage.mission_id == mid).first():
+                    continue
+                s.add(PendingTriage(pulse_id=pid, mission_id=mid, status="pending", attempts=0, created_at=now, updated_at=now))
+                added += 1
+            if added:
+                try:
+                    s.commit()
+                except Exception:
+                    s.rollback()
+                    # Concurrent enqueue race: insert individually skipping duplicates
+                    added = 0
+                    for pid, mid in dict.fromkeys(pairs):
+                        if s.query(PendingTriage.id).filter(PendingTriage.pulse_id == pid, PendingTriage.mission_id == mid).first():
+                            continue
+                        try:
+                            s.add(PendingTriage(pulse_id=pid, mission_id=mid, status="pending", attempts=0, created_at=now, updated_at=now))
+                            s.commit()
+                            added += 1
+                        except Exception:
+                            s.rollback()
+        return added
+
+    def _recover_pending_triage_sync(self) -> int:
+        with db_session(get_engine()) as s:
+            s.query(PendingTriage).filter(PendingTriage.status == "processing").update(
+                {PendingTriage.status: "pending", PendingTriage.updated_at: utcnow()}, synchronize_session=False
+            )
+            s.commit()
+            return int(s.query(PendingTriage.id).filter(PendingTriage.status == "pending").count())
+
+    def _pending_triage_count_sync(self) -> int:
+        with db_session(get_engine()) as s:
+            return int(s.query(PendingTriage.id).filter(PendingTriage.status == "pending").count())
+
+    def _claim_pending_triage_batch_sync(self, limit: int = 16) -> list[tuple[int, int, str]]:
+        now = utcnow()
+        with db_session(get_engine()) as s:
+            rows = (
+                s.query(PendingTriage)
+                .filter(PendingTriage.status == "pending")
+                .order_by(PendingTriage.created_at.asc(), PendingTriage.id.asc())
+                .limit(limit)
+                .all()
+            )
+            if not rows:
+                return []
+            claimed: list[tuple[int, int, str]] = []
+            for r in rows:
+                r.status = "processing"
+                r.updated_at = now
+                claimed.append((int(r.id), int(r.pulse_id), str(r.mission_id)))
+            s.commit()
+            return claimed
+
+    def _finish_pending_triage_sync(self, row_ids: list[int], error: Optional[str] = None, max_attempts: int = 3) -> None:
+        if not row_ids:
+            return
+        now = utcnow()
+        with db_session(get_engine()) as s:
+            if error is None:
+                s.query(PendingTriage).filter(PendingTriage.id.in_(row_ids)).delete(synchronize_session=False)
+            else:
+                err_msg = error[:500]
+                for r in s.query(PendingTriage).filter(PendingTriage.id.in_(row_ids)).all():
+                    r.attempts = int(r.attempts or 0) + 1
+                    r.last_error = err_msg
+                    r.status = "failed" if r.attempts >= max_attempts else "pending"
+                    r.updated_at = now
+            s.commit()
+
     async def evaluate_pulse_gate1(self, pulse_id: int, only_mission_id: Optional[str] = None) -> int:
         passed_pairs = await run_db(self._evaluate_pulse_gate1_sync, pulse_id, only_mission_id)
-        for pair in passed_pairs:
-            if pair not in self._queued_pairs:
-                self._queued_pairs.add(pair)
-                try:
-                    self._triage_queue.put_nowait(pair)
-                except asyncio.QueueFull:
-                    self._queued_pairs.discard(pair)
+        if passed_pairs:
+            await run_db(self._enqueue_pending_triage_sync, passed_pairs)
+            if self._triage_wake is not None:
+                self._triage_wake.set()
         return len(passed_pairs)
 
     async def _triage_batch_loop(self) -> None:
         while self._running:
             try:
-                batch = [await self._triage_queue.get()]
+                pending_n = await run_db(self._pending_triage_count_sync)
+                if pending_n == 0:
+                    if self._triage_wake is None:
+                        await asyncio.sleep(0.25)
+                        continue
+                    self._triage_wake.clear()
+                    # Re-check after clearing wake event so no enqueue between check and wait is missed
+                    if await run_db(self._pending_triage_count_sync) == 0:
+                        await self._triage_wake.wait()
+                        self._triage_wake.clear()
+                deadline = asyncio.get_running_loop().time() + self._batch_coalesce_sec
+                while self._running and (rem := deadline - asyncio.get_running_loop().time()) > 0:
+                    if await run_db(self._pending_triage_count_sync) >= 16:
+                        break
+                    if self._triage_wake is None:
+                        await asyncio.sleep(min(0.2, rem))
+                    else:
+                        self._triage_wake.clear()
+                        try:
+                            await asyncio.wait_for(self._triage_wake.wait(), timeout=rem)
+                        except asyncio.TimeoutError:
+                            break
+                claimed = await run_db(self._claim_pending_triage_batch_sync, 16)
+                if not claimed:
+                    continue
+                row_ids = [rid for rid, _, _ in claimed]
+                pairs = [(pid, mid) for _, pid, mid in claimed]
+                try:
+                    await self._run_gate2_triage_batch(pairs)
+                    await run_db(self._finish_pending_triage_sync, row_ids, None)
+                except asyncio.CancelledError:
+                    # Leave rows in `processing` so startup crash-recovery returns them to `pending`
+                    raise
+                except Exception as exc:
+                    logger.exception("Error in Gate 2 triage batch")
+                    await run_db(self._finish_pending_triage_sync, row_ids, str(exc))
+                    await asyncio.sleep(2.0)
             except asyncio.CancelledError:
                 break
-            deadline = asyncio.get_running_loop().time() + 2.0
-            while len(batch) < 16 and (rem := deadline - asyncio.get_running_loop().time()) > 0:
-                try:
-                    batch.append(await asyncio.wait_for(self._triage_queue.get(), timeout=rem))
-                except asyncio.TimeoutError:
-                    break
-            for pair in batch:
-                self._queued_pairs.discard(pair)
-            try:
-                await self._run_gate2_triage_batch(batch)
             except Exception:
-                logger.exception("Error in Gate 2 triage batch")
+                logger.exception("Error in durable triage inbox loop")
+                await asyncio.sleep(1.0)
+
+    async def _outbox_retry_loop(self) -> None:
+        while self._running:
+            try:
+                if (self.settings.alert_webhook_url or "").strip():
+                    await flush_pending_alert_webhooks(settings=self.settings, client=self._http, db_engine=get_engine())
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Error flushing outbound alert webhook outbox")
+            await asyncio.sleep(60.0)
 
     async def _await_live_seam_completion(self, batch: list[tuple[int, str]]) -> None:
         if not self.live_channel_checker:
@@ -400,8 +526,8 @@ class MissionEngine:
             if mv_d: await self.bus.publish("baseline_movement", {"mission_id": mission.id, "baseline": mv_d})
             for al in alerts:
                 await self.bus.publish("signal_alert", al)
-                if self.settings.alert_webhook_url:
-                    asyncio.create_task(dispatch_outbound_alert_webhook(al, settings=self.settings, client=self._http))
+                if self.settings.alert_webhook_url and al.get("id") is not None:
+                    asyncio.create_task(deliver_alert_outbox_item(int(al["id"]), al, settings=self.settings, client=self._http, db_engine=get_engine()))
         for m_id in touched:
             asyncio.create_task(self._synthesize_living_brief(m_id))
 
@@ -590,7 +716,7 @@ class MissionEngine:
             m = s.get(Mission, mission_id)
             if not m: return False
             clips = [r[0] for r in s.query(SignalHit.audio_clip_relpath).filter(SignalHit.mission_id == mission_id, SignalHit.audio_clip_relpath.isnot(None)).all() if r[0] and str(r[0]).startswith("hits/")]
-            for mdl in (SignalHit, SignalCluster, SignalAlert, HourlyMissionRollup):
+            for mdl in (PendingTriage, SignalHit, SignalCluster, SignalAlert, HourlyMissionRollup):
                 s.query(mdl).filter(mdl.mission_id == mission_id).delete()
             s.delete(m); s.commit()
             for rel in set(clips):

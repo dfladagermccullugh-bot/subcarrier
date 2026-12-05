@@ -351,6 +351,7 @@ class StreamSupervisor:
     def _insert_pulse(
         self, speech_chunk: SpeechChunk, channel_name: str, country: str, asr_language: str,
         asr_lang_prob: float, asr_provider: str, text_src: str, text_en: str, clip_rel: str, emb_blob: Optional[bytes],
+        asr_latency_ms: Optional[float] = None,
     ) -> tuple[dict[str, Any], int]:
         with db_session(get_engine()) as session:
             now_utc = utcnow()
@@ -358,7 +359,7 @@ class StreamSupervisor:
             pulse = TranscriptPulse(
                 channel_id=speech_chunk.channel_id, channel_name=channel_name, country=country,
                 t_start=speech_chunk.t_start, t_end=speech_chunk.t_end, duration_sec=speech_chunk.duration_sec,
-                lang_src=lang_clean, lang_conf=asr_lang_prob, asr_provider=asr_provider,
+                lang_src=lang_clean, lang_conf=asr_lang_prob, asr_provider=asr_provider, asr_latency_ms=asr_latency_ms,
                 text_src=text_src, text_en=text_en, audio_clip_relpath=clip_rel, embedding_blob=emb_blob, created_at=now_utc,
             )
             session.add(pulse)
@@ -402,6 +403,7 @@ class StreamSupervisor:
             self._last_text_by_channel[speech_chunk.channel_id] = asr_res.text
 
         if is_hallucinated_or_junk(text_src):
+            self.asr.record_junk_drop(asr_res.provider, asr_res.language)
             return
         text_en = text_src if asr_res.language.startswith("en") else (text_en_raw.strip() or text_src)
         clip_rel = await asyncio.get_running_loop().run_in_executor(self._vad_pool, save_proof_clip, speech_chunk.wav_bytes, self.settings.clips_dir, speech_chunk.channel_id, speech_chunk.t_start, self.settings.max_stored_clips)
@@ -416,6 +418,6 @@ class StreamSupervisor:
         core_text = text_en if asr_res.language.startswith("en") else f"{text_en}\n{text_src}"
         embed_input = f"[Broadcast: {channel_name} ({country}) | Preceding context: {prior_ctx[-500:]}]\nFocus segment: {core_text}" if prior_ctx else f"[Broadcast: {channel_name} ({country})]\n{core_text}"
         emb_blob = await self.embedder.embed_one(embed_input, is_query=False)
-        pulse_dict, pulse_id = await run_db(self._insert_pulse, speech_chunk, channel_name, country, asr_res.language, asr_res.language_probability, asr_res.provider, text_src, text_en, clip_rel, emb_blob)
+        pulse_dict, pulse_id = await run_db(self._insert_pulse, speech_chunk, channel_name, country, asr_res.language, asr_res.language_probability, asr_res.provider, text_src, text_en, clip_rel, emb_blob, asr_res.latency_ms)
         await run_db(self._mark_channel_health, speech_chunk.channel_id, True, None, asr_res.language, True)
         await self.bus.publish("pulse", {**pulse_dict, "pulse_id": pulse_id})

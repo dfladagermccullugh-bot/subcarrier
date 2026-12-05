@@ -11,13 +11,23 @@ export interface RetentionSnapshot {
   last_run?: { ran_at: string; pruned_audits: number; pruned_pulses: number; remaining_pulses: number; hourly_rollup_rows: number } | null;
 }
 
+export interface AsrScoreboardRow {
+  provider: string; language?: string; calls: number; ok: number; err: number; junk_drops: number;
+  success_rate_pct: number; wilson_lb_pct: number; p50_ms: number | null; p95_ms: number | null;
+  avg_conf: number | null; quality_score: number; healthy: boolean; cooldown_remaining_sec: number;
+}
+
 export interface SystemStatus {
   ingestion_running: boolean; ambient_pinned?: boolean; active_workers: number; max_active_streams: number;
   auto_infill_benched?: boolean; active_basket?: StreamBasketItem | null; active_channels_count: number;
   catalog_channels_count: number; pulses_total: number; pulses_last_60m: number; pulses_per_min: number;
   active_missions_count: number; total_hits_count: number; unacknowledged_alerts_count?: number;
   llm_configured: boolean; chief_model: string; triage_model: string;
-  asr: { configured_order: string[]; has_any_provider: boolean; providers: Record<string, { healthy: boolean; cooldown_remaining_sec: number; ok: number; err: number }> };
+  asr: {
+    configured_order: string[]; has_any_provider: boolean;
+    providers: Record<string, { healthy: boolean; cooldown_remaining_sec: number; ok: number; err: number; junk_drops?: number; p95_ms?: number | null }>;
+    scoreboard?: AsrScoreboardRow[];
+  };
   retention?: RetentionSnapshot;
   stream_states: Record<string, { channel_id: string; channel_name: string; country: string; state: string; pinned_rt?: boolean; error?: string; updated_at: string }>;
 }

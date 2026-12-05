@@ -880,9 +880,13 @@ def test_durable_hit_clip_vault_and_mission_dossier_export(tmp_path: Path, monke
     asyncio.run(_run())
 
 
-def test_stream_packs_and_dossier_routes(monkeypatch):
+def test_stream_packs_and_dossier_routes(tmp_path: Path, monkeypatch):
     from src.api.main import app, runtime
+    from src.config import get_settings
 
+    iso_db = tmp_path / "test_packs_routes.db"
+    monkeypatch.setattr(get_settings(), "db_path", iso_db)
+    monkeypatch.setattr(runtime.settings, "db_path", iso_db)
     monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
     monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
 
@@ -1296,7 +1300,7 @@ def test_tiered_retention_rollup_before_prune_and_hit_protection(tmp_path: Path)
         )
         assert total_rolled_pulses == 3
 
-        # Verify post-pruning baseline share uses rollup denominator (not just surviving hit-linked pulses)
+        # Verify post-pruning baseline share uses rollup denominator (both intra-hour AND across hour boundary!)
         from src.agents.baseline import compute_mission_baseline_movement
 
         m_keep = Mission(id="msn-keep", title="Keep Test", objective_prompt="Test", status="active")
@@ -1305,6 +1309,19 @@ def test_tiered_retention_rollup_before_prune_and_hit_protection(tmp_path: Path)
         mv_after = compute_mission_baseline_movement(session2, m_keep, now=old_ts + timedelta(minutes=5))
         assert mv_after["pulses_1h"] == 2
         assert mv_after["share_1h_pct"] == pytest.approx(50.0)
+
+        # Explicitly test crossing an hour boundary after ephemeral pruning (`:57` -> `:02` next hour)
+        cross_ts = (now - timedelta(hours=32)).replace(minute=57, second=0, microsecond=0)
+        p_c1 = TranscriptPulse(channel_id="us-news1", channel_name="News One", country="US", t_start=cross_ts, t_end=cross_ts, duration_sec=12.0, lang_src="en", text_src="Cross eph", text_en="Cross eph", created_at=cross_ts)
+        p_c2 = TranscriptPulse(channel_id="us-news1", channel_name="News One", country="US", t_start=cross_ts, t_end=cross_ts, duration_sec=12.0, lang_src="en", text_src="Cross hit", text_en="Cross hit", created_at=cross_ts)
+        session2.add_all([p_c1, p_c2])
+        session2.flush()
+        session2.add(SignalHit(mission_id="msn-keep", pulse_id=p_c2.id, channel_id="us-news1", channel_name="News One", country="US", lang_src="en", verified_quote="Cross hit", pulse_created_at=cross_ts, created_at=cross_ts))
+        session2.commit()
+        run_retention_cycle_sync(db_path=db_file, pulse_retention_hours=24)
+        mv_cross = compute_mission_baseline_movement(session2, m_keep, now=cross_ts + timedelta(minutes=5))
+        assert mv_cross["pulses_1h"] == 2
+        assert mv_cross["share_1h_pct"] == pytest.approx(50.0)
     finally:
         session2.close()
 
@@ -1483,6 +1500,11 @@ def test_chief_cross_lingual_scope_guard_and_new_api_endpoints(tmp_path: Path, m
     asyncio.run(_run_scope_check())
 
     # 2. Verify new FastAPI Basket, Facets, Baseline, Alerts, and Compaction routes
+    from src.config import get_settings
+
+    iso_routes_db = tmp_path / "test_chief_routes.db"
+    monkeypatch.setattr(get_settings(), "db_path", iso_routes_db)
+    monkeypatch.setattr(runtime.settings, "db_path", iso_routes_db)
     monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
     monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
 
@@ -2217,3 +2239,213 @@ def test_trends_explore_parquet_exports_per_watch_toggles_and_modern_protocols(
         assert sent_body["type"] == "io.subcarrier.signal.regime_breakout"
 
     asyncio.run(_verify_cloudevents_hmac())
+
+
+def test_durable_triage_inbox_crash_recovery_and_alert_outbox_retry(tmp_path: Path, monkeypatch):
+    from src.agents.baseline import flush_pending_alert_webhooks
+    from src.storage.models import PendingTriage, SignalAlert
+    from src.storage.retention import run_retention_cycle_sync
+
+    db_file = tmp_path / "test_durability.db"
+    clips_dir = tmp_path / "clips_dur"
+    settings = Settings(
+        db_path=db_file,
+        clips_dir=clips_dir,
+        openrouter_api_key="",
+        alert_webhook_url="https://hooks.example.test/alerts",
+    )
+    monkeypatch.setattr("src.agents.mission_worker.get_engine", lambda: get_engine(db_file))
+    engine = get_engine(db_file)
+
+    now = datetime.now(timezone.utc)
+    old_ts = now - timedelta(hours=30)
+
+    # Seed an old pulse stuck in `pending_triage` (`status="processing"`, simulating unclean crash mid-batch)
+    # and a SignalAlert waiting in the outbox (`webhook_sent=False`).
+    s = get_session(engine)
+    try:
+        m = Mission(
+            id="msn-dur",
+            title="Crash Recovery Watch",
+            objective_prompt="Track grid substation failures",
+            status="active",
+        )
+        p = TranscriptPulse(
+            channel_id="us-grid",
+            channel_name="CBS News",
+            country="US",
+            t_start=old_ts,
+            t_end=old_ts + timedelta(seconds=12),
+            duration_sec=12.0,
+            lang_src="en",
+            lang_conf=0.98,
+            asr_provider="deepgram:nova-3",
+            text_src="Emergency officials warned of regional grid substation failures overnight.",
+            text_en="Emergency officials warned of regional grid substation failures overnight.",
+            created_at=old_ts,
+        )
+        s.add_all([m, p])
+        s.flush()
+        pid = p.id
+        s.add(PendingTriage(pulse_id=pid, mission_id=m.id, status="processing", attempts=0, created_at=old_ts, updated_at=old_ts))
+        al = SignalAlert(
+            mission_id=m.id,
+            mission_title=m.title,
+            alert_type="regime_breakout",
+            regime_state="breakout",
+            severity="critical",
+            headline="Grid Breakout",
+            detail="3.5x baseline",
+            webhook_sent=False,
+            created_at=now,
+        )
+        s.add(al)
+        s.commit()
+        aid = al.id
+    finally:
+        s.close()
+
+    # Retention must NOT prune the 30h-old pulse while it is still queued in `pending_triage`
+    run_retention_cycle_sync(db_path=db_file, pulse_retention_hours=24)
+    s_chk = get_session(engine)
+    try:
+        assert s_chk.get(TranscriptPulse, pid) is not None
+    finally:
+        s_chk.close()
+
+    # Restart MissionEngine -> recovers stuck `processing` inbox row, drains it into a SignalHit, and clears inbox
+    async def _run_recovery_and_outbox():
+        bus = EventBus()
+        emb = EmbeddingClient(settings)
+        worker = MissionEngine(settings=settings, bus=bus, embedder=emb)
+        worker._batch_coalesce_sec = 0.05
+        # Disable automatic outbox loop firing against real URL during inbox test
+        worker.settings = settings.model_copy(update={"alert_webhook_url": ""})
+        await worker.start()
+        try:
+            await asyncio.sleep(0.5)
+        finally:
+            await worker.stop()
+            await emb.close()
+
+        # Verify durable alert outbox retry: fails once (503), succeeds on second sweep -> webhook_sent=True
+        fake_http = MagicMock()
+        fail_resp = MagicMock()
+        fail_resp.raise_for_status.side_effect = RuntimeError("503 upstream timeout")
+        ok_resp = MagicMock()
+        ok_resp.raise_for_status = MagicMock()
+        fake_http.post = AsyncMock(side_effect=[fail_resp, ok_resp])
+
+        r1 = await flush_pending_alert_webhooks(settings=settings, client=fake_http, db_engine=engine)
+        assert r1 == {"sent": 0, "failed": 1}
+
+        s2 = get_session(engine)
+        try:
+            a_row = s2.get(SignalAlert, aid)
+            assert a_row is not None
+            assert a_row.webhook_sent is False
+            assert a_row.webhook_attempts == 1
+            assert a_row.webhook_last_error and "503" in a_row.webhook_last_error
+        finally:
+            s2.close()
+
+        r2 = await flush_pending_alert_webhooks(settings=settings, client=fake_http, db_engine=engine)
+        assert r2 == {"sent": 1, "failed": 0}
+
+        s3 = get_session(engine)
+        try:
+            hits = s3.query(SignalHit).filter(SignalHit.mission_id == "msn-dur").all()
+            rem_inbox = s3.query(PendingTriage).filter(PendingTriage.mission_id == "msn-dur").all()
+            a_row2 = s3.get(SignalAlert, aid)
+            assert len(hits) == 1
+            assert rem_inbox == []
+            assert a_row2 is not None and a_row2.webhook_sent is True
+            assert a_row2.webhook_attempts == 2
+            assert a_row2.webhook_last_error is None
+        finally:
+            s3.close()
+
+    asyncio.run(_run_recovery_and_outbox())
+
+
+def test_asr_scoreboard_telemetry_api_and_mcp_resource(tmp_path: Path, monkeypatch):
+    from fastmcp import Client
+    from src.api.main import app, runtime
+    from src.api.routes import mcp_server
+    from src.config import get_settings
+
+    iso_db = tmp_path / "test_asr_scoreboard.db"
+    monkeypatch.setattr(get_settings(), "db_path", iso_db)
+    monkeypatch.setattr(runtime.settings, "db_path", iso_db)
+    monkeypatch.setattr(runtime.settings, "openrouter_api_key", "")
+    monkeypatch.setattr(runtime.settings, "auto_start_ingestion", False)
+
+    # Reset router telemetry cleanly for isolated assertion
+    runtime.asr_router._stats.clear()
+    runtime.asr_router._lang_stats.clear()
+    runtime.asr_router._cooldown_until.clear()
+
+    # Seed pre-boot historical TranscriptPulse rows (created_at < router.started_at)
+    eng = get_engine(iso_db)
+    hist_ts = runtime.asr_router.started_at - timedelta(minutes=20)
+    s = get_session(eng)
+    try:
+        for i in range(4):
+            s.add(
+                TranscriptPulse(
+                    channel_id="us-cbs",
+                    channel_name="CBS News",
+                    country="US",
+                    t_start=hist_ts,
+                    t_end=hist_ts + timedelta(seconds=12),
+                    duration_sec=12.0,
+                    lang_src="en",
+                    lang_conf=0.96,
+                    asr_provider="deepgram:nova-3",
+                    asr_latency_ms=420.0 + i * 30.0,
+                    text_src=f"Historical broadcast segment {i}",
+                    text_en=f"Historical broadcast segment {i}",
+                    created_at=hist_ts,
+                )
+            )
+        s.commit()
+    finally:
+        s.close()
+
+    # Record live session calls across English + Arabic + one error + one junk drop
+    runtime.asr_router._record_stat("deepgram", True, lang="en", latency_ms=380.0, confidence=0.98)
+    runtime.asr_router._record_stat("deepgram", True, lang="en", latency_ms=410.0, confidence=0.97)
+    runtime.asr_router.record_junk_drop("deepgram:nova-3", "en")
+    runtime.asr_router._record_stat("soniox", True, lang="ar", latency_ms=650.0, confidence=0.94)
+    runtime.asr_router._record_stat("soniox", False, lang="ar", latency_ms=2500.0)
+
+    with TestClient(app) as client:
+        r_status = client.get("/api/status")
+        assert r_status.status_code == 200
+        assert isinstance(r_status.json()["asr"]["scoreboard"], list)
+
+        r_sb = client.get("/api/asr/scoreboard?hours_back=24&format=json")
+        assert r_sb.status_code == 200
+        sb = r_sb.json()
+        prov_map = {r["provider"]: r for r in sb["providers"]}
+        # 4 pre-boot DB rows + 2 live calls = 6 total deepgram calls (zero double-counting)
+        assert prov_map["deepgram"]["calls"] == 6
+        assert prov_map["deepgram"]["junk_drops"] == 1
+        assert 0.0 <= prov_map["deepgram"]["quality_score"] <= 100.0
+        assert prov_map["soniox"]["calls"] == 2
+        assert prov_map["soniox"]["err"] == 1
+        assert any(r["provider"] == "soniox" and r["language"] == "ar" for r in sb["by_language"])
+
+        r_csv = client.get("/api/asr/scoreboard?hours_back=24&format=csv")
+        assert r_csv.status_code == 200
+        assert "wilson_lb_pct" in r_csv.text
+        assert "deepgram" in r_csv.text
+        assert "soniox" in r_csv.text
+
+    async def _check_mcp_resource():
+        async with Client(mcp_server) as mcp_client:
+            res = await mcp_client.read_resource("subcarrier://asr-scoreboard")
+            assert len(res) >= 1
+            assert "deepgram" in str(res[0])
+
+    asyncio.run(_check_mcp_resource())

@@ -18,6 +18,7 @@ from src.storage.models import (
     HourlyChannelRollup,
     HourlyMissionRollup,
     Mission,
+    PendingTriage,
     SignalHit,
     TranscriptPulse,
     get_engine,
@@ -200,10 +201,13 @@ class SubcarrierStateMachine(RuleBasedStateMachine):
                 ephemeral_wavs = list(self.clips_dir.glob("*.wav"))
                 assert len(ephemeral_wavs) <= 5
 
-            # 4. Deleted Watches leave zero orphan SignalHit or HourlyMissionRollup rows
+            # 4. Deleted Watches leave zero orphan SignalHit, PendingTriage, or HourlyMissionRollup rows
             live_m_ids = {r[0] for r in s.query(Mission.id).all()}
             for (mr_mid,) in s.query(HourlyMissionRollup.mission_id).distinct().all():
                 assert mr_mid in live_m_ids
+            for pt in s.query(PendingTriage).all():
+                assert pt.mission_id in live_m_ids
+                assert pt.pulse_id in pulse_ids
 
             # 5. Rollup conservation by (channel_id, lang_src)
             rolled_by_lang: dict[tuple[str, str], int] = {}

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -236,6 +238,43 @@ def health() -> dict[str, Any]:
 @app.get("/api/status")
 async def system_status() -> dict[str, Any]:
     return await _db(_system_status_sync)
+
+
+def _asr_scoreboard_sync(session: Session, hours_back: int = 24) -> dict[str, Any]:
+    since = utcnow() - timedelta(hours=max(1, min(720, int(hours_back or 24))))
+    hist_rows = (
+        session.query(
+            TranscriptPulse.asr_provider,
+            TranscriptPulse.lang_src,
+            TranscriptPulse.lang_conf,
+            TranscriptPulse.asr_latency_ms,
+        )
+        .filter(TranscriptPulse.created_at >= since, TranscriptPulse.created_at < runtime.asr_router.started_at)
+        .all()
+    )
+    board = runtime.asr_router.scoreboard_summary(db_rows=hist_rows)
+    return {"generated_at_utc": utcnow().isoformat(), "hours_back": hours_back, **board}
+
+
+@app.get("/api/asr/scoreboard")
+async def get_asr_scoreboard(
+    hours_back: int = Query(24, ge=1, le=720),
+    format: str = Query("json"),
+):
+    board = await _db(lambda s: _asr_scoreboard_sync(s, hours_back=hours_back))
+    if format.strip().lower() == "csv":
+        buf = io.StringIO()
+        cols = ["provider", "language", "calls", "ok", "err", "junk_drops", "success_rate_pct", "wilson_lb_pct", "p50_ms", "p95_ms", "avg_conf", "quality_score", "healthy"]
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\n")
+        w.writeheader()
+        w.writerows(board["by_language"] or [{**r, "language": "all"} for r in board["providers"]])
+        stamp = utcnow().strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="subcarrier_asr_scoreboard_{stamp}.csv"'},
+        )
+    return board
 
 
 @app.post("/api/ingestion/start")

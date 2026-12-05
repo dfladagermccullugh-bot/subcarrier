@@ -44,7 +44,7 @@ class Settings(BaseModel):
     openrouter_base_url: str = _s("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
     chief_model: str = _s("CHIEF_MODEL", "anthropic/claude-haiku-5.5")
     synthesis_model: str = _s("SYNTHESIS_MODEL", "anthropic/claude-haiku-5.5")
-    decision_model: str = _s("DECISION_MODEL", "typesafe/jev-1.13")
+    decision_model: str = _s("DECISION_MODEL", "typesafe/jev-1.14")
     enable_jev_gate: bool = _b("ENABLE_JEV_GATE", True)
     triage_model: str = _s("TRIAGE_MODEL", "anthropic/claude-haiku-5.5")
     triage_fallback_model: str = _s("TRIAGE_FALLBACK_MODEL", "meta/muse-ember")

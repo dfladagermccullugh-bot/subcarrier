@@ -167,3 +167,51 @@ def test_z3_prove_pcm_carry_alignment_and_timestamp_monotonicity() -> None:
         ),
     )
     assert s.check() == z3.unsat
+
+
+def _z3_asr_latency_penalty(ms: z3.ArithRef) -> z3.ArithRef:
+    m = z3.If(ms < 0, z3.RealVal(0), ms)
+    return z3.If(
+        m <= z3.RealVal(250),
+        z3.RealVal(0),
+        z3.If(
+            m <= z3.RealVal(3500),
+            z3.RealVal(5) * (m - z3.RealVal(250)) / z3.RealVal(3250),
+            z3.If(
+                m <= z3.RealVal(15000),
+                z3.RealVal(5) + z3.RealVal(5) * (m - z3.RealVal(3500)) / z3.RealVal(11500),
+                z3.RealVal(10),
+            ),
+        ),
+    )
+
+
+def test_z3_prove_asr_latency_penalty_and_quality_score_invariants() -> None:
+    """
+    Formally proves over all R^4:
+      1. 0 <= asr_latency_penalty(ms) <= 10 for all ms.
+      2. Latency penalty is monotonically non-decreasing in ms.
+      3. Clamped ASR quality score stays in [0, 100] and is monotonic in higher Wilson LB & lower latency.
+    """
+    ms1, ms2, lb1, lb2 = z3.Reals("ms1 ms2 lb1 lb2")
+    pen1, pen2 = _z3_asr_latency_penalty(ms1), _z3_asr_latency_penalty(ms2)
+
+    def _clamp100(x: z3.ArithRef) -> z3.ArithRef:
+        return z3.If(x < 0, z3.RealVal(0), z3.If(x > 100, z3.RealVal(100), x))
+
+    q1 = _clamp100(z3.RealVal(100) * lb1 - pen1)
+    q2 = _clamp100(z3.RealVal(100) * lb2 - pen2)
+
+    s = z3.Solver()
+    s.add(
+        lb1 >= 0, lb1 <= 1, lb2 >= 0, lb2 <= 1,
+        z3.Or(
+            pen1 < 0,
+            pen1 > 10,
+            z3.And(ms2 >= ms1, pen2 < pen1),
+            q1 < 0,
+            q1 > 100,
+            z3.And(lb2 >= lb1, ms2 <= ms1, q2 < q1),
+        ),
+    )
+    assert s.check() == z3.unsat

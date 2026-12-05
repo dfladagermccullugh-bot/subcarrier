@@ -113,6 +113,52 @@ def classify_kleinberg_regime(
     return "quiet"
 
 
+def wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
+    """
+    95% Wilson score interval lower bound in [0.0, 1.0].
+    Penalizes small sample sizes honestly (e.g., 20/20 -> ~0.839, 2000/2000 -> ~0.998).
+    """
+    n = int(total)
+    if n <= 0:
+        return 0.0
+    k = max(0, min(int(successes), n))
+    if k == 0:
+        return 0.0
+    z_pos = max(0.0, float(z))
+    p = k / n
+    z2 = z_pos * z_pos
+    denom = 1.0 + z2 / n
+    center = p + z2 / (2.0 * n)
+    margin = z_pos * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))
+    return min(1.0, max(0.0, (center - margin) / denom))
+
+
+def asr_latency_penalty(p95_latency_ms: float) -> float:
+    """
+    Continuous, monotonically non-decreasing latency penalty in [0.0, 10.0]:
+      - <= 250 ms     -> 0.0 pts
+      - 250..3500 ms  -> linear 0.0..5.0 pts
+      - 3500..15000ms -> linear 5.0..10.0 pts
+      - >= 15000 ms   -> 10.0 pts
+    """
+    ms = max(0.0, float(p95_latency_ms or 0.0))
+    if ms <= 250.0:
+        return 0.0
+    if ms <= 3500.0:
+        return 5.0 * (ms - 250.0) / 3250.0
+    if ms <= 15000.0:
+        return 5.0 + 5.0 * (ms - 3500.0) / 11500.0
+    return 10.0
+
+
+def asr_quality_score(successes: int, total: int, p95_latency_ms: float, z: float = 1.96) -> float:
+    """Bounded [0.0, 100.0] live provider score: 100 * Wilson lower bound minus p95 latency penalty."""
+    if int(total) <= 0:
+        return 0.0
+    raw = 100.0 * wilson_lower_bound(successes, total, z=z) - asr_latency_penalty(p95_latency_ms)
+    return round(min(100.0, max(0.0, raw)), 2)
+
+
 def interleave_round_robin(groups: Iterable[list[_T]], limit: int, key_fn=None) -> list[_T]:
     """Generic duplicate-free round-robin interleaver across N ranked candidate lists."""
     buckets = [g for g in groups if g]

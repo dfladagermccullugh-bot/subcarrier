@@ -109,6 +109,17 @@ export function TechnicalInspector({
                   <div>Chief: <span className="font-mono text-zinc-400">{status.chief_model}</span></div>
                   <div>Triage: <span className="font-mono text-zinc-400">{status.triage_model}</span></div>
                   <div>STT Order: <span className="font-mono text-zinc-400">{status.asr.configured_order.join(" → ") || "none"}</span></div>
+                  {!!status.asr.scoreboard?.length && (
+                    <div className="pt-1.5 space-y-1">
+                      <div className="text-[11px] font-medium text-zinc-400">Live STT Telemetry</div>
+                      {status.asr.scoreboard.slice(0, 4).map((row) => (
+                        <div key={row.provider} className="flex items-center justify-between font-mono text-[10px] text-zinc-400">
+                          <span className={row.healthy ? "text-zinc-300" : "text-amber-300"}>{row.provider}</span>
+                          <span>Q={row.quality_score} · {row.ok}/{row.calls}{row.p95_ms !== null ? ` · p95 ${Math.round(row.p95_ms)}ms` : ""}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>

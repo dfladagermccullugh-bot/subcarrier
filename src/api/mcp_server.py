@@ -206,6 +206,29 @@ def build_mcp_server(get_runtime: Callable[[], "AppRuntime"]) -> FastMCP:
     async def resource_baskets() -> dict[str, Any]:
         return await db_call(lambda s: {"baskets": list_baskets(s)})
 
+    @mcp.resource("subcarrier://asr-scoreboard")
+    async def resource_asr_scoreboard() -> dict[str, Any]:
+        from datetime import timedelta
+        from ..storage.models import utcnow
+
+        rt = get_runtime()
+
+        def _sb(s: Session) -> dict[str, Any]:
+            since = utcnow() - timedelta(hours=24)
+            hist_rows = (
+                s.query(
+                    TranscriptPulse.asr_provider,
+                    TranscriptPulse.lang_src,
+                    TranscriptPulse.lang_conf,
+                    TranscriptPulse.asr_latency_ms,
+                )
+                .filter(TranscriptPulse.created_at >= since, TranscriptPulse.created_at < rt.asr_router.started_at)
+                .all()
+            )
+            return {"generated_at_utc": utcnow().isoformat(), "hours_back": 24, **rt.asr_router.scoreboard_summary(db_rows=hist_rows)}
+
+        return await db_call(_sb)
+
     @mcp.resource("ui://subcarrier/trends-chart", mime_type="text/html")
     def resource_mcp_app_trends_chart() -> str:
         return MCP_APP_TRENDS_HTML
@@ -240,6 +263,6 @@ MCP_EXPOSED_CAPABILITIES: dict[str, Any] = {
         {"name": "get_broadcast_pulse", "summary": "System status, alerts & 'Spotted on Air' live topics"},
         {"name": "ask_chief_analyst", "summary": "Delegate multi-step broadcast synthesis to Chief Analyst"},
     ],
-    "resources": ["subcarrier://status", "subcarrier://watches", "subcarrier://watches/{mission_id}/brief", "subcarrier://baskets", "ui://subcarrier/trends-chart"],
+    "resources": ["subcarrier://status", "subcarrier://watches", "subcarrier://watches/{mission_id}/brief", "subcarrier://baskets", "subcarrier://asr-scoreboard", "ui://subcarrier/trends-chart"],
     "prompts": ["executive_airwaves_brief", "framing_divergence_audit"],
 }

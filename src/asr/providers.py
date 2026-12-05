@@ -16,7 +16,8 @@ from ..config import Settings
 
 @dataclass
 class ASRResult:
-    text: str; language: str; language_probability: float; provider: str; translated_en: Optional[str] = None
+    text: str; language: str; language_probability: float; provider: str
+    translated_en: Optional[str] = None; latency_ms: Optional[float] = None
 
 
 _LANG_MAP = {

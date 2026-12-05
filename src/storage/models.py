@@ -129,6 +129,7 @@ class TranscriptPulse(Base):
     lang_src: Mapped[str] = mapped_column(String(16), index=True, default="en")
     lang_conf: Mapped[float] = mapped_column(Float, default=1.0)
     asr_provider: Mapped[str] = mapped_column(String(32), default="unknown")
+    asr_latency_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     text_src: Mapped[str] = mapped_column(Text)
     text_en: Mapped[str] = mapped_column(Text)
     audio_clip_relpath: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
@@ -140,6 +141,7 @@ class TranscriptPulse(Base):
             "id": self.id, "channel_id": self.channel_id, "channel_name": self.channel_name, "country": self.country,
             "t_start": _iso(self.t_start), "t_end": _iso(self.t_end), "duration_sec": round(self.duration_sec, 2),
             "lang_src": self.lang_src, "lang_conf": round(self.lang_conf, 3), "asr_provider": self.asr_provider,
+            "asr_latency_ms": round(self.asr_latency_ms, 1) if self.asr_latency_ms is not None else None,
             "text_src": self.text_src, "text_en": self.text_en,
             "audio_url": f"/clips/{self.audio_clip_relpath}" if self.audio_clip_relpath else None,
             "created_at": _iso(self.created_at),
@@ -338,6 +340,19 @@ class HourlyMissionRollup(Base):
     avg_relevance: Mapped[float] = mapped_column(Float, default=0.0)
 
 
+class PendingTriage(Base):
+    __tablename__ = "pending_triage"
+    __table_args__ = (UniqueConstraint("pulse_id", "mission_id", name="uq_pending_triage_pulse_mission"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pulse_id: Mapped[int] = mapped_column(Integer, index=True)
+    mission_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), index=True, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
 class SignalAlert(Base):
     __tablename__ = "signal_alerts"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -351,6 +366,8 @@ class SignalAlert(Base):
     metrics_json: Mapped[str] = mapped_column(Text, default="{}")
     acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
     webhook_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    webhook_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    webhook_last_error: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True, default=utcnow)
 
     metrics = _json_dict_prop("metrics_json")
@@ -360,7 +377,9 @@ class SignalAlert(Base):
             "id": self.id, "mission_id": self.mission_id, "mission_title": self.mission_title,
             "alert_type": self.alert_type, "regime_state": self.regime_state, "severity": self.severity,
             "headline": self.headline, "detail": self.detail, "metrics": self.metrics,
-            "acknowledged": self.acknowledged, "webhook_sent": self.webhook_sent, "created_at": _iso(self.created_at),
+            "acknowledged": self.acknowledged, "webhook_sent": self.webhook_sent,
+            "webhook_attempts": int(self.webhook_attempts or 0), "webhook_last_error": self.webhook_last_error,
+            "created_at": _iso(self.created_at),
         }
 
 
@@ -374,6 +393,9 @@ _COLUMN_MIGRATIONS = (
     ("signal_clusters", "novelty_score", "FLOAT DEFAULT 1.0"),
     ("signal_hits", "pulse_created_at", "DATETIME"),
     ("hourly_mission_rollups", "pole_counts_json", "TEXT DEFAULT '{}'"),
+    ("transcript_pulses", "asr_latency_ms", "FLOAT"),
+    ("signal_alerts", "webhook_attempts", "INTEGER DEFAULT 0"),
+    ("signal_alerts", "webhook_last_error", "VARCHAR(512)"),
 )
 
 

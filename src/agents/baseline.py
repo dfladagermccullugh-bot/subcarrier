@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..config import Settings, get_settings
 from ..core.invariants import bounded_airtime_share_pct, classify_kleinberg_regime, classify_pole, jensen_shannon_divergence_3pole
 from ..storage.catalog import ScopeMatcher, compile_scope_matcher
-from ..storage.models import HourlyChannelRollup, HourlyMissionRollup, Mission, SignalAlert, SignalHit, TranscriptPulse, as_utc
+from ..storage.models import HourlyChannelRollup, HourlyMissionRollup, Mission, SignalAlert, SignalHit, TranscriptPulse, as_utc, db_session, get_engine, run_db
 
 logger = logging.getLogger(__name__)
 
@@ -49,16 +49,12 @@ def _compute_single_baseline(
     msn_rollups: list[HourlyMissionRollup], hits_24h: list[SignalHit], timeline_hours: int = 12,
 ) -> dict[str, Any]:
     win_1h_start, anchor_hour = anchor_now - timedelta(minutes=60), _floor_hour(anchor_now)
+    prev_hour = _floor_hour(win_1h_start)
     pulses_by_hour: dict[datetime, int] = {}
     for cr in ch_rollups:
         if matcher.matches(cr.channel_id, cr.country, cr.lang_src, cr.category):
             bh = _floor_hour(cr.bucket_hour)
             pulses_by_hour[bh] = pulses_by_hour.get(bh, 0) + int(cr.pulse_count or 0)
-
-    pulses_1h = max(
-        sum(1 for cid, cty, lsrc in raw_pulses_1h if matcher.matches(cid, cty or "", lsrc or "en")),
-        pulses_by_hour.get(anchor_hour, 0),
-    )
 
     hits_by_hour: dict[datetime, int] = {}
     live_hit_hours: set[datetime] = set()
@@ -74,7 +70,28 @@ def _compute_single_baseline(
     hits_1h_rows = [h for h in hits_24h if h.broadcast_at >= win_1h_start]
     hits_base_rows = [h for h in hits_24h if h.broadcast_at < win_1h_start]
     hits_1h = len(hits_1h_rows)
-    pulses_1h = max(pulses_1h, hits_1h)
+
+    raw_anchor = raw_prev = 0
+    for row in raw_pulses_1h:
+        cid, cty, lsrc = row[0], row[1], row[2]
+        p_ts = row[3] if len(row) > 3 else anchor_now
+        if matcher.matches(cid, cty or "", lsrc or "en"):
+            if _floor_hour(p_ts) == anchor_hour:
+                raw_anchor += 1
+            else:
+                raw_prev += 1
+
+    anchor_pulses = max(raw_anchor, pulses_by_hour.get(anchor_hour, 0))
+    if prev_hour < anchor_hour:
+        prev_has_activity = raw_prev > 0 or any(_floor_hour(h.broadcast_at) == prev_hour for h in hits_1h_rows)
+        if prev_has_activity:
+            prev_overlap = max(0.0, min(1.0, (anchor_hour - win_1h_start).total_seconds() / 3600.0))
+            prev_pulses = max(raw_prev, int(round(pulses_by_hour.get(prev_hour, 0) * prev_overlap)))
+        else:
+            prev_pulses = 0
+    else:
+        prev_pulses = 0
+    pulses_1h = max(anchor_pulses + prev_pulses, hits_1h)
     uniq_ch_1h = len({h.channel_name for h in hits_1h_rows if h.channel_name})
     uniq_cty_1h = len({h.country for h in hits_1h_rows if h.country})
 
@@ -168,7 +185,7 @@ def compute_baseline_movements_batch(
 
     win_1h_start, base_24h_start, anchor_hour = anchor_now - timedelta(minutes=60), _floor_hour(anchor_now - timedelta(hours=24)), _floor_hour(anchor_now)
     ch_rollups = session.query(HourlyChannelRollup).filter(HourlyChannelRollup.bucket_hour >= base_24h_start, HourlyChannelRollup.bucket_hour <= anchor_hour).all()
-    raw_pulses_1h = session.query(TranscriptPulse.channel_id, TranscriptPulse.country, TranscriptPulse.lang_src).filter(TranscriptPulse.created_at >= win_1h_start, TranscriptPulse.created_at <= anchor_now).all()
+    raw_pulses_1h = session.query(TranscriptPulse.channel_id, TranscriptPulse.country, TranscriptPulse.lang_src, TranscriptPulse.created_at).filter(TranscriptPulse.created_at >= win_1h_start, TranscriptPulse.created_at <= anchor_now).all()
 
     m_ids = [m.id for m in missions]
     msn_rollups: dict[str, list[HourlyMissionRollup]] = defaultdict(list)
@@ -233,11 +250,13 @@ def detect_regime_alerts_sync(
     return mv, created
 
 
-async def dispatch_outbound_alert_webhook(alert_dict: dict[str, Any], settings: Optional[Settings] = None, client: Optional[httpx.AsyncClient] = None) -> bool:
+async def dispatch_outbound_alert_webhook_detailed(
+    alert_dict: dict[str, Any], settings: Optional[Settings] = None, client: Optional[httpx.AsyncClient] = None
+) -> tuple[bool, Optional[str]]:
     cfg = settings or get_settings()
     url = (cfg.alert_webhook_url or "").strip()
     if not url:
-        return False
+        return False, "ALERT_WEBHOOK_URL not configured"
     head, det = alert_dict.get("headline", "Subcarrier Signal Movement Alert"), alert_dict.get("detail", "")
     reg, sev = str(alert_dict.get("regime_state", "steady")).upper(), str(alert_dict.get("severity", "high")).upper()
     headers = {"Content-Type": "application/json"}
@@ -267,10 +286,79 @@ async def dispatch_outbound_alert_webhook(alert_dict: dict[str, Any], settings: 
         else:
             resp = await http.post(url, json=payload, headers=headers)
         resp.raise_for_status()
-        return True
+        return True, None
     except Exception as exc:
-        logger.warning("Outbound alert webhook failed: %s", exc)
-        return False
+        err_msg = str(exc)[:480]
+        logger.warning("Outbound alert webhook failed: %s", err_msg)
+        return False, err_msg
     finally:
         if owns:
             await http.aclose()
+
+
+async def dispatch_outbound_alert_webhook(alert_dict: dict[str, Any], settings: Optional[Settings] = None, client: Optional[httpx.AsyncClient] = None) -> bool:
+    ok, _ = await dispatch_outbound_alert_webhook_detailed(alert_dict, settings=settings, client=client)
+    return ok
+
+
+async def deliver_alert_outbox_item(
+    alert_id: int,
+    alert_dict: dict[str, Any],
+    settings: Optional[Settings] = None,
+    client: Optional[httpx.AsyncClient] = None,
+    db_engine: Optional[Any] = None,
+) -> bool:
+    cfg = settings or get_settings()
+    if not (cfg.alert_webhook_url or "").strip():
+        return False
+    ok, err = await dispatch_outbound_alert_webhook_detailed(alert_dict, settings=cfg, client=client)
+
+    def _record() -> None:
+        eng = db_engine or get_engine()
+        with db_session(eng) as s:
+            row = s.get(SignalAlert, alert_id)
+            if not row:
+                return
+            row.webhook_attempts = int(row.webhook_attempts or 0) + 1
+            if ok:
+                row.webhook_sent = True
+                row.webhook_last_error = None
+            else:
+                row.webhook_last_error = (err or "Webhook delivery failed")[:500]
+            s.commit()
+
+    await run_db(_record)
+    return ok
+
+
+async def flush_pending_alert_webhooks(
+    settings: Optional[Settings] = None,
+    client: Optional[httpx.AsyncClient] = None,
+    max_attempts: int = 5,
+    batch_limit: int = 20,
+    db_engine: Optional[Any] = None,
+) -> dict[str, int]:
+    cfg = settings or get_settings()
+    if not (cfg.alert_webhook_url or "").strip():
+        return {"sent": 0, "failed": 0}
+
+    def _load() -> list[tuple[int, dict[str, Any]]]:
+        eng = db_engine or get_engine()
+        with db_session(eng) as s:
+            rows = (
+                s.query(SignalAlert)
+                .filter(SignalAlert.webhook_sent.is_(False), SignalAlert.webhook_attempts < max_attempts)
+                .order_by(SignalAlert.created_at.asc())
+                .limit(batch_limit)
+                .all()
+            )
+            return [(int(r.id), r.to_dict()) for r in rows]
+
+    pending = await run_db(_load)
+    sent = failed = 0
+    for aid, adict in pending:
+        if await deliver_alert_outbox_item(aid, adict, settings=cfg, client=client, db_engine=db_engine):
+            sent += 1
+        else:
+            failed += 1
+    return {"sent": sent, "failed": failed}
